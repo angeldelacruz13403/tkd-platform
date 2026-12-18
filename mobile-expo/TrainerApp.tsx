@@ -1,8 +1,12 @@
+import { hasActiveTraining } from './AppUpdates';
+import CloseButton from './CloseButton';
+import { shareTrainingPdf } from './training-pdf';
+import AppUpdates from './AppUpdates';
+import { attemptLabel } from './training-execution';
 import React, { useMemo, useState, useEffect } from "react";
 import {
   Alert,
   Modal,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
@@ -10,18 +14,22 @@ import {
   TouchableOpacity,
   View,
   ActivityIndicator,
-  Dimensions,
+  Share,
+  Image,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   fetchApi,
+  getApiUrl,
   fetchAthletesFromApi,
   createAthleteInApi,
+  updateAthleteInApi,
   createTournamentInApi,
   createTrainingInApi,
   createCompetitionInApi,
-  generateWorkoutPlanFromApi,
+  deleteTrainingInApi,
   requestAICoachAdvice,
   fetchLiveTelemetryFromApi,
   loginToApi,
@@ -30,8 +38,13 @@ import {
 import RealtimePpmChart from "./RealtimePpmChart";
 import TrainingRunner from "./TrainingRunner";
 import ClubHub from "./ClubHub";
-
-const { width } = Dimensions.get("window");
+import ReadinessScreen from "./ReadinessScreen";
+import AIWorkoutReview from "./AIWorkoutReview";
+import TrainingFolders from "./TrainingFolders";
+import StoreScreen from "./StoreScreen";
+import AthletePasswordDialog from "./AthletePasswordDialog";
+import TrainingHeartRateDetail from "./TrainingHeartRateDetail";
+import { TRAINING_CATEGORIES } from "./training-categories";
 
 export type TrainerUser = {
   id: string;
@@ -39,11 +52,13 @@ export type TrainerUser = {
   email?: string;
   role?: string;
   clubId?: string;
+  profile?: { athleteId?: string };
 };
 
 export type Athlete = {
   id: string;
   fullName: string;
+  userId?: string;
   isCompetitor?: boolean;
   category?: string;
   beltRank?: string;
@@ -60,13 +75,14 @@ type ModuleKey =
   | "athletes"
   | "coaches"
   | "trainings"
-  | "competitions"
+  | "store"
   | "ai"
   | "content"
   | "analytics"
   | "reports"
   | "live-ppm"
-  | "club";
+  | "club"
+  | "readiness";
 
 type Row = Record<string, any>;
 
@@ -102,11 +118,12 @@ const BELT_RANKS = [
 const modules: Array<[ModuleKey, string, keyof typeof Ionicons.glyphMap]> = [
   ["dashboard", "Dashboard Club", "grid-outline"],
   ["club", "Clases · Cuotas · Logros", "business-outline"],
+  ["readiness", "Readiness del Equipo", "pulse-outline"],
   ["live-ppm", "PPM en Vivo 📡 Escuadrón", "heart-outline"],
   ["athletes", "Atletas WT", "people-outline"],
   ["coaches", "Cuerpo Técnico", "ribbon-outline"],
   ["trainings", "Entrenamientos & TRIMP", "barbell-outline"],
-  ["competitions", "Competiciones & Combate", "trophy-outline"],
+  ["store", "Tienda", "bag-handle-outline"],
   ["ai", "Estudio de IA Coach", "sparkles-outline"],
   ["content", "Biblioteca Técnica WT", "videocam-outline"],
   ["analytics", "Estadísticas & Carga", "bar-chart-outline"],
@@ -115,13 +132,13 @@ const modules: Array<[ModuleKey, string, keyof typeof Ionicons.glyphMap]> = [
 
 interface TrainerAppProps {
   initialUser?: TrainerUser | null;
-  onSwitchToTelemetry?: () => void;
+  onSwitchToAthlete?: () => void;
   onLogout?: () => void;
 }
 
 export default function TrainerApp({
   initialUser,
-  onSwitchToTelemetry,
+  onSwitchToAthlete,
   onLogout,
 }: TrainerAppProps) {
   const [user, setUser] = useState<TrainerUser | null>(initialUser || null);
@@ -138,6 +155,9 @@ export default function TrainerApp({
 
   // Modales de Gestión
   const [athleteModalVisible, setAthleteModalVisible] = useState(false);
+  const [passwordTarget, setPasswordTarget] = useState<Athlete | null>(null);
+  const [expandedTrainingId, setExpandedTrainingId] = useState<string | null>(null);
+  const [heartRateDetail, setHeartRateDetail] = useState<Row | null>(null);
   const [trainingModalVisible, setTrainingModalVisible] = useState(false);
   const [competitionModalVisible, setCompetitionModalVisible] = useState(false);
   const [tournamentModalVisible, setTournamentModalVisible] = useState(false);
@@ -146,6 +166,9 @@ export default function TrainerApp({
 
   // Form State: Atleta
   const [newAthleteName, setNewAthleteName] = useState("");
+  const [newAthleteBirth, setNewAthleteBirth] = useState("");
+  const [editingAthleteId, setEditingAthleteId] = useState<string | null>(null);
+  const [newAthleteMaxBpm, setNewAthleteMaxBpm] = useState("");
   const [newAthleteCategory, setNewAthleteCategory] = useState("SENIOR_M_68");
   const [newAthleteBelt, setNewAthleteBelt] = useState("Cinturón Negro 1º Dan");
   const [newAthleteWeight, setNewAthleteWeight] = useState("68");
@@ -176,11 +199,10 @@ export default function TrainerApp({
   const [tournamentTatami, setTournamentTatami] = useState("1");
   const [selectedTournamentAthleteIds, setSelectedTournamentAthleteIds] = useState<string[]>([]);
   const [savingTournament, setSavingTournament] = useState(false);
+  const [selectedTournamentBracket, setSelectedTournamentBracket] = useState<Row | null>(null);
 
   // Form State: IA Workout
   const [aiObjective, setAiObjective] = useState("Potencia anaeróbica y contraataque");
-  const [aiGeneratedPlan, setAiGeneratedPlan] = useState<string | null>(null);
-  const [loadingAiPlan, setLoadingAiPlan] = useState(false);
 
   // Form State: IA Reglamento
   const [ragQuestion, setRagQuestion] = useState("");
@@ -271,14 +293,22 @@ export default function TrainerApp({
   }
 
   function handleLogout() {
-    setUser(null);
-    setApiToken("");
+    if (hasActiveTraining()) {
+      Alert.alert('Entrenamiento en curso', 'Finaliza y guarda el entrenamiento antes de cerrar sesión. Tu sesión seguirá abierta.');
+      return;
+    }
     if (onLogout) onLogout();
+    else { setUser(null); setApiToken(""); }
   }
 
   async function loadModule(key: ModuleKey) {
     setActive(key);
     setDrawer(false);
+    if (key === "store") {
+      setLoading(false);
+      setError("");
+      return;
+    }
     setLoading(true);
     setError("");
     try {
@@ -291,15 +321,6 @@ export default function TrainerApp({
       } else if (key === "trainings") {
         const res = await fetchApi("trainings");
         setRows(res.data || []);
-      } else if (key === "competitions") {
-        const [matches, tournaments] = await Promise.all([
-          fetchApi("competitions"),
-          fetchApi("tournaments"),
-        ]);
-        setRows([
-          ...(tournaments.data || []).map((item: Row) => ({ ...item, _recordType: "tournament" })),
-          ...(matches.data || []).map((item: Row) => ({ ...item, _recordType: "match" })),
-        ]);
       } else if (key === "analytics") {
         const res = await fetchApi("analytics");
         setRows(res.data || []);
@@ -316,16 +337,59 @@ export default function TrainerApp({
     }
   }
 
-  // Guardar nuevo atleta
+  function openAddAthlete() {
+    setEditingAthleteId(null);
+    setNewAthleteName("");
+    setNewAthleteBirth("");
+    setNewAthleteMaxBpm("");
+    setAthleteModalVisible(true);
+  }
+
+  function openEditAthlete(athlete: Row) {
+    setEditingAthleteId(athlete.id);
+    setNewAthleteName(athlete.fullName || athlete.name || "");
+    setNewAthleteBirth(athlete.dateOfBirth || "");
+    setNewAthleteCategory(athlete.category || "SENIOR_M_68");
+    setNewAthleteBelt(athlete.beltRank || BELT_RANKS[0]);
+    setNewAthleteWeight(String(athlete.weightKg || ""));
+    setNewAthleteHeight(String(athlete.heightCm || ""));
+    setNewAthleteMaxBpm(athlete.maxHeartRateMeasuredBpm ? String(athlete.maxHeartRateMeasuredBpm) : "");
+    setAthleteModalVisible(true);
+  }
+
+  // Guardar nuevo atleta o los cambios de uno existente
   async function handleCreateAthlete() {
     if (!newAthleteName.trim()) {
       Alert.alert("Atención", "Introduce el nombre completo del atleta.");
       return;
     }
+    const birth = newAthleteBirth.trim();
+    if (birth && !/^\d{4}-\d{2}-\d{2}$/.test(birth)) {
+      Alert.alert("Atención", "La fecha de nacimiento debe tener el formato AAAA-MM-DD, por ejemplo 2000-05-20.");
+      return;
+    }
     setSavingAthlete(true);
     try {
+      if (editingAthleteId) {
+        const maxBpm = Number(newAthleteMaxBpm);
+        await updateAthleteInApi(editingAthleteId, {
+          fullName: newAthleteName.trim(),
+          dateOfBirth: birth || undefined,
+          category: newAthleteCategory,
+          beltRank: newAthleteBelt,
+          weightKg: Number(newAthleteWeight) || undefined,
+          heightCm: Number(newAthleteHeight) || undefined,
+          ...(maxBpm >= 120 && maxBpm <= 230 ? { maxHeartRateBpm: maxBpm } : {}),
+        });
+        Alert.alert("Ficha actualizada", `${newAthleteName.trim()} modificado.`);
+        setAthleteModalVisible(false);
+        setEditingAthleteId(null);
+        setAthletes(await fetchAthletesFromApi());
+        return;
+      }
       await createAthleteInApi({
         fullName: newAthleteName.trim(),
+        dateOfBirth: newAthleteBirth.trim() || undefined,
         category: newAthleteCategory,
         beltRank: newAthleteBelt,
         weightKg: Number(newAthleteWeight) || 68,
@@ -336,6 +400,7 @@ export default function TrainerApp({
       Alert.alert("Éxito", `Atleta ${newAthleteName.trim()} registrado en el club.`);
       setAthleteModalVisible(false);
       setNewAthleteName("");
+      setNewAthleteBirth("");
       const refreshed = await fetchAthletesFromApi();
       setAthletes(refreshed);
     } catch (e: any) {
@@ -412,7 +477,6 @@ export default function TrainerApp({
       Alert.alert("Éxito", "Combate registrado correctamente para el campeonato.");
       setCompetitionModalVisible(false);
       setCompOpponentAthleteId("");
-      if (active === "competitions") loadModule("competitions");
     } catch (e: any) {
       Alert.alert("Error", e?.message || "No se pudo registrar el combate.");
     } finally {
@@ -549,36 +613,40 @@ export default function TrainerApp({
       }
       setTournamentModalVisible(false);
       setSelectedTournamentAthleteIds([]);
-      Alert.alert("Torneo creado", `${entrants.length} inscritos · ${savedBouts} registros de bracket guardados en ${groups.size} categorías.`);
-      if (active === "competitions") await loadModule("competitions");
+      Alert.alert(
+        "Torneo creado",
+        `${entrants.length} inscritos · ${savedBouts} combates del sorteo guardados en ${groups.size} categorías.`,
+        [
+          {
+            text: "Compartir inscripción",
+            onPress: () => { void shareTournamentRegistration({ id: tournamentId, name: tournamentName.trim() }); },
+          },
+          { text: "Ver sorteo", onPress: () => setSelectedTournamentBracket({ id: tournamentId, name: tournamentName.trim() }) },
+          { text: "Cerrar", style: "cancel" },
+        ],
+      );
     } catch (value) {
       const detail = value instanceof Error ? value.message : "Error de conexión.";
       Alert.alert(tournamentId ? "Bracket guardado parcialmente" : "No se pudo crear el torneo", tournamentId ? `Torneo ${tournamentId}; ${savedBouts} combates guardados. ${detail}` : detail);
-      if (tournamentId && active === "competitions") await loadModule("competitions");
     } finally {
       setSavingTournament(false);
     }
   }
 
-  // Generar entrenamiento con IA
-  async function handleGenerateWorkout() {
-    const currentAthlete = athletes.find((a) => a.id === selectedAthleteId) || athletes[0];
-    if (!currentAthlete) {
-      Alert.alert("Atención", "Selecciona un atleta para personalizar el plan.");
-      return;
-    }
-    setLoadingAiPlan(true);
-    setAiGeneratedPlan(null);
+  async function shareTournamentRegistration(tournament: Row) {
     try {
-      const res = await generateWorkoutPlanFromApi(currentAthlete.id, aiObjective);
-      setAiGeneratedPlan(JSON.stringify(res.data?.plan || {}, null, 2));
-    } catch (error) {
+      const origin = new URL(getApiUrl()).origin;
+      const url = `${origin}/register-tournament/${encodeURIComponent(tournament.id)}`;
+      await Share.share({
+        title: `Inscripción · ${tournament.name || "Torneo"}`,
+        message: `Inscríbete en ${tournament.name || "el torneo"}: ${url}`,
+        url,
+      });
+    } catch (value) {
       Alert.alert(
-        "No se pudo generar el plan",
-        error instanceof Error ? error.message : "No se ha guardado ningún resultado.",
+        "No se pudo compartir el enlace",
+        value instanceof Error ? value.message : "Comprueba la conexión e inténtalo de nuevo.",
       );
-    } finally {
-      setLoadingAiPlan(false);
     }
   }
 
@@ -619,7 +687,7 @@ export default function TrainerApp({
           <View style={styles.brand}>
             <Ionicons name="shield-checkmark" size={34} color="#07111f" />
           </View>
-          <Text style={styles.kicker}>TKD GLOBAL HUB · PANEL COACH</Text>
+          <Text style={styles.kicker}>TKDCORE · PANEL COACH</Text>
           <Text style={styles.title}>Centro de Mando del Entrenador</Text>
           <Text style={styles.subtitle}>
             Gestiona tu plantilla de atletas WT, sesiones de entrenamiento, torneos, IA de combate y telemetría de pulsómetros desde tu móvil.
@@ -666,16 +734,34 @@ export default function TrainerApp({
             )}
           </TouchableOpacity>
 
-          {onSwitchToTelemetry && (
-            <TouchableOpacity style={styles.secondaryBtn} onPress={onSwitchToTelemetry}>
-              <Ionicons name="pulse" size={18} color="#38bdf8" />
-              <Text style={styles.secondaryBtnText}>Ver telemetría BLE</Text>
+          {onSwitchToAthlete && (
+            <TouchableOpacity style={styles.secondaryBtn} onPress={onSwitchToAthlete}>
+              <Ionicons name="person-outline" size={18} color="#38bdf8" />
+              <Text style={styles.secondaryBtnText}>Ir al panel de atleta</Text>
             </TouchableOpacity>
           )}
         </ScrollView>
       </SafeAreaView>
     );
   }
+
+  const confirmDeleteTraining = (item: Row) => {
+    Alert.alert("Eliminar entrenamiento", `¿Eliminar «${item.title || "Entrenamiento"}»? Esta acción no se puede deshacer.`, [
+      { text: "Cancelar", style: "cancel" },
+      {
+        text: "Eliminar",
+        style: "destructive",
+        onPress: async () => {
+          try {
+            await deleteTrainingInApi(String(item.id));
+            setRows((current) => current.filter((row) => row.id !== item.id));
+          } catch (value) {
+            Alert.alert("No se pudo eliminar", value instanceof Error ? value.message : "Error de conexión.");
+          }
+        },
+      },
+    ]);
+  };
 
   // ─── RENDER DE COMPONENTES INTERNOS ──────────────────────────────────────
   const metric = (value: string | number, label: string, color = "#a6e22e") => (
@@ -686,24 +772,16 @@ export default function TrainerApp({
   );
 
   const listCard = (item: Row, key: ModuleKey) => {
-    const title = key === "competitions"
-      ? item._recordType === "tournament"
-        ? item.name || "Torneo"
-        : `${item.athleteName || "Atleta"} vs ${item.opponentName || "Rival"}`
-      : item.fullName || item.name || item.title || item.tournamentName || "Registro";
+    const title = item.fullName || item.name || item.title || item.tournamentName || "Registro";
     const meta =
       key === "athletes"
         ? `${item.category || "WT"} · ${item.weightKg || item.weight || 0} kg · ${item.beltRank || "Dan"}`
         : key === "trainings"
         ? `${item.athleteName || "Atleta"} · ${item.date ? new Date(item.date).toLocaleDateString("es-ES") : "Sin fecha"} · ${item.durationMinutes || 0} min · ${item.avgHeartRateBpm || "—"} BPM medio · TRIMP ${item.trimpScore || 0}`
-        : key === "competitions"
-        ? item._recordType === "tournament"
-          ? `${item.date || "Sin fecha"} · ${item.venue || "Sede por confirmar"} · ${(item.registered_athletes || []).length} inscritos`
-          : `${item.tournamentName || "Combate"} · ${item.phase || "Fase pendiente"} · ${item.result || "PENDIENTE"}`
         : item.specialty || item.type || item.description || item.venue || "Información de club";
 
     return (
-      <View key={item.id || title} style={styles.card}>
+      <View key={item.id || title} style={[styles.card, (key === "athletes" || key === "trainings") && { flexWrap: "wrap" }]}>
         <View style={styles.avatar}>
           <Text style={styles.avatarText}>{String(title).slice(0, 1).toUpperCase()}</Text>
         </View>
@@ -712,10 +790,47 @@ export default function TrainerApp({
           <Text style={styles.itemMeta}>{meta}</Text>
           {key === "trainings" && Array.isArray(item.blockMetrics) && item.blockMetrics.map((block: Row, index: number) => (
             <Text key={block.id || index} style={[styles.itemMeta, { marginTop: 4, color: "#94a3b8" }]}>
-              {block.title}: {block.sampleCount ? `${block.avgBpm} BPM media · ${block.maxBpm} BPM máx.` : "Sin muestras de PPM"}
+              {attemptLabel(block as any)} · ID {block.id}: {block.sampleCount ? `${block.avgBpm} BPM media · ${block.maxBpm} BPM máx.` : "Sin muestras de PPM"}
             </Text>
           ))}
         </View>
+        {key === "trainings" && (
+          <View style={{ width: "100%", marginTop: 10 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <TouchableOpacity style={styles.roleToggle} onPress={() => setExpandedTrainingId((current) => current === item.id ? null : item.id)} accessibilityLabel={`Resumen de ${item.title || "entrenamiento"}`}>
+                <Text style={styles.roleToggleText}>{expandedTrainingId === item.id ? "Ocultar resumen" : "Ver resumen"}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.roleToggle} onPress={() => setHeartRateDetail(item)} accessibilityLabel={`Ver pulsaciones por ejercicio de ${item.title || "entrenamiento"}`}>
+                <Text style={styles.roleToggleText}>Pulsaciones por ejercicio</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.roleToggle} onPress={() => void shareTrainingPdf(item as any).catch((error) => Alert.alert("No se pudo generar el PDF", error instanceof Error ? error.message : "Error al generar el PDF."))} accessibilityLabel={`Guardar PDF de ${item.title || "entrenamiento"}`}>
+                <Text style={styles.roleToggleText}>Guardar o compartir PDF</Text>
+              </TouchableOpacity>
+            </View>
+            {expandedTrainingId === item.id && (
+              <View style={{ marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: "#1e293b" }}>
+                <Text style={styles.itemMeta}>
+                  Máximo: {item.maxHeartRateBpm || "—"} BPM · Esfuerzo: {item.rpeScore || "—"}/10 · Muestras: {Array.isArray(item.bpmSeries) ? item.bpmSeries.length : 0}
+                </Text>
+                {item.heartRateZones && (
+                  <Text style={[styles.itemMeta, { marginTop: 6 }]}>
+                    Zonas · Z1 {item.heartRateZones.zone1RecoveryMin} min · Z2 {item.heartRateZones.zone2AerobicMin} min · Z3 {item.heartRateZones.zone3TempoMin} min · Z4 {item.heartRateZones.zone4ThresholdMin} min · Z5 {item.heartRateZones.zone5AnaerobicMin} min
+                  </Text>
+                )}
+                {!!item.aiFeedback && <Text style={[styles.itemMeta, { marginTop: 6 }]}>Notas: {item.aiFeedback}</Text>}
+              </View>
+            )}
+          </View>
+        )}
+        {key === "trainings" && (
+          <TouchableOpacity
+            onPress={() => confirmDeleteTraining(item)}
+            accessibilityLabel={`Eliminar entrenamiento ${item.title || ""}`}
+            style={{ padding: 8 }}
+          >
+            <Ionicons name="trash-outline" size={20} color="#ef4444" />
+          </TouchableOpacity>
+        )}
         {key === "athletes" && (
           <View style={styles.badgeContainer}>
             <Text
@@ -732,13 +847,34 @@ export default function TrainerApp({
           </View>
         )}
         {key === "athletes" && (
-          <TouchableOpacity style={styles.roleToggle} onPress={() => handleCompetitorRole(item as Athlete)}>
-            <Text style={styles.roleToggleText}>{item.isCompetitor ? "Quitar de competidores" : "Convertir en competidor"}</Text>
-          </TouchableOpacity>
+          <View style={{ width: "100%", flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
+            <TouchableOpacity style={styles.roleToggle} onPress={() => openEditAthlete(item)} accessibilityLabel={`Editar datos de ${title}`}>
+              <Text style={styles.roleToggleText}>Editar datos</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.roleToggle} onPress={() => handleCompetitorRole(item as Athlete)}>
+              <Text style={styles.roleToggleText}>{item.isCompetitor ? "Quitar de competidores" : "Convertir en competidor"}</Text>
+            </TouchableOpacity>
+            {!!item.userId && <TouchableOpacity style={styles.roleToggle} onPress={() => setPasswordTarget(item as Athlete)} accessibilityLabel={`Cambiar contraseña de ${title}`}>
+              <Text style={styles.roleToggleText}>Cambiar contraseña</Text>
+            </TouchableOpacity>}
+          </View>
         )}
       </View>
     );
   };
+
+  const selectedTournamentMatches = selectedTournamentBracket
+    ? rows
+        .filter((item) =>
+          item._recordType === "match" &&
+          String(item.tournamentId || item.tournament_id || "") === String(selectedTournamentBracket.id)
+        )
+        .sort((first, second) =>
+          String(first.weightDivision || first.category || "").localeCompare(String(second.weightDivision || second.category || "")) ||
+          Number(first.round || 0) - Number(second.round || 0) ||
+          Number(first.matchNumber || 0) - Number(second.matchNumber || 0)
+        )
+    : [];
 
   const action = (
     label: string,
@@ -753,7 +889,7 @@ export default function TrainerApp({
       <Ionicons
         name={icon}
         size={20}
-        color={variant === "primary" ? "#07111f" : "#a6e22e"}
+        color={variant === "primary" ? "#bae6fd" : "#7dd3fc"}
       />
       <Text style={variant === "primary" ? styles.actionText : styles.actionDarkText}>
         {label}
@@ -764,6 +900,12 @@ export default function TrainerApp({
   function content() {
     if (active === "club") {
       return <ClubHub role={user?.role} clubId={user?.clubId} />;
+    }
+    if (active === "store") {
+      return <StoreScreen />;
+    }
+    if (active === "readiness") {
+      return <ReadinessScreen role={user?.role} clubId={user?.clubId} hasOwnAthlete={Boolean(user?.profile?.athleteId)} />;
     }
     if (active === "dashboard") {
       const fitCount = clubAthletes.filter((a) => a.injuryStatus === "FIT").length;
@@ -778,13 +920,10 @@ export default function TrainerApp({
 
           <Text style={styles.sectionSubtitle}>Acciones directas de Entrenador</Text>
           {action("Añadir nuevo atleta a la plantilla", "person-add-outline", () =>
-            setAthleteModalVisible(true)
+            openAddAthlete()
           )}
           {action("Registrar sesión de entrenamiento", "barbell-outline", () =>
             setTrainingModalVisible(true)
-          )}
-          {action("Crear combate / torneo", "trophy-outline", () =>
-            setCompetitionModalVisible(true)
           )}
           {action("Generar plan de entrenamiento con IA", "sparkles-outline", () =>
             setAiWorkoutModalVisible(true)
@@ -793,18 +932,19 @@ export default function TrainerApp({
             setAiQuestionModalVisible(true)
           )}
 
-          {onSwitchToTelemetry && (
-            <TouchableOpacity style={styles.switchBar} onPress={onSwitchToTelemetry}>
-              <Ionicons name="speedometer-outline" size={24} color="#38bdf8" />
-              <View style={styles.flex}>
-                <Text style={styles.switchTitle}>Telemetría BLE del atleta</Text>
-                <Text style={styles.switchSub}>
-                  Frecuencia cardíaca en vivo
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={20} color="#7890a8" />
-            </TouchableOpacity>
-          )}
+          <TouchableOpacity
+            style={styles.switchBar}
+            onPress={() => setActive("live-ppm")}
+            accessibilityRole="button"
+            accessibilityLabel="Abrir telemetría BLE en vivo del escuadrón"
+          >
+            <Ionicons name="speedometer-outline" size={24} color="#38bdf8" />
+            <View style={styles.flex}>
+              <Text style={styles.switchTitle}>Telemetría BLE del atleta</Text>
+              <Text style={styles.switchSub}>Frecuencia cardíaca en vivo</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={20} color="#7890a8" />
+          </TouchableOpacity>
 
           <Text style={[styles.sectionSubtitle, { marginTop: 24 }]}>
             Plantilla actual ({clubAthletes.length})
@@ -823,7 +963,7 @@ export default function TrainerApp({
             <Text style={styles.section}>Plantilla de Atletas WT</Text>
             <TouchableOpacity
               style={styles.smallAddBtn}
-              onPress={() => setAthleteModalVisible(true)}
+              onPress={openAddAthlete}
             >
               <Ionicons name="add" size={18} color="#07111f" />
               <Text style={styles.smallAddBtnText}>Añadir</Text>
@@ -849,7 +989,7 @@ export default function TrainerApp({
           )}
 
           {action("Añadir Atleta a la plantilla", "person-add-outline", () =>
-            setAthleteModalVisible(true)
+            openAddAthlete()
           )}
         </>
       );
@@ -910,15 +1050,15 @@ export default function TrainerApp({
           {liveTelemetry.filter((athlete) => athlete.blockTelemetry).map((athlete) => (
             <View key={`blocks-${athlete.athleteId}`} style={{ backgroundColor: "#0d1f17", borderRadius: 14, padding: 12, marginBottom: 10, borderWidth: 1, borderColor: "#22c55e50" }}>
               <Text style={{ color: "#4ade80", fontSize: 11, fontWeight: "800" }}>
-                EN CURSO · {athlete.athleteName} · BLOQUE {athlete.blockTelemetry.currentBlock.index + 1}/{athlete.blockTelemetry.blocks.length}
+                EN CURSO · {athlete.athleteName} · {athlete.blockTelemetry.awaitingBlock ? "SIN BLOQUE ACTIVO" : `BLOQUE ${athlete.blockTelemetry.currentBlock.index + 1}`}
               </Text>
               <Text style={{ color: "#f1f5f9", fontSize: 14, fontWeight: "700", marginTop: 5 }}>
-                {athlete.blockTelemetry.currentBlock.title} · {athlete.currentBpm || "—"} BPM actuales
+                {athlete.blockTelemetry.awaitingBlock ? "Elige otro bloque o finaliza el entreno" : attemptLabel(athlete.blockTelemetry.currentBlock)} · {athlete.currentBpm || "—"} BPM actuales
               </Text>
               {athlete.blockTelemetry.blocks.map((block: Row, index: number) => (
                 <View key={block.id || index} style={{ flexDirection: "row", justifyContent: "space-between", marginTop: 7 }}>
                   <Text style={{ color: block.completed ? "#4ade80" : "#94a3b8", fontSize: 11 }}>
-                    {block.completed ? "✓" : index === athlete.blockTelemetry.currentBlock.index ? "▶" : "○"} {block.title}
+                    {block.completed ? "✓" : !athlete.blockTelemetry.awaitingBlock && block.id === athlete.blockTelemetry.currentBlock.id ? "▶" : "○"} {attemptLabel(block as any)} · ID {block.id}
                   </Text>
                   <Text style={{ color: "#cbd5e1", fontSize: 11 }}>
                     {block.sampleCount ? `${block.avgBpm} BPM media · ${block.maxBpm} máx.` : "Esperando PPM"}
@@ -928,47 +1068,18 @@ export default function TrainerApp({
             </View>
           ))}
           <Text style={[styles.section, { marginTop: 8 }]}>Historial de entrenamientos realizados</Text>
-          {!loading && rows.filter((item) => item.status === "COMPLETED").map((item) => listCard(item, active))}
+          {!loading && (
+            <TrainingFolders
+              sessions={rows.filter((item) => item.status === "COMPLETED")}
+              renderSession={(item) => listCard(item, active)}
+            />
+          )}
           {!loading && !rows.some((item) => item.status === "COMPLETED") && (
-            <Text style={styles.muted}>No hay entrenamientos completados para los atletas de tu roster.</Text>
+            <Text style={[styles.muted, { marginTop: 10 }]}>Todavía no hay sesiones completadas. Las carpetas se irán llenando al registrar entrenamientos.</Text>
           )}
 
           {action("Registrar Nueva Sesión", "barbell-outline", () =>
             setTrainingModalVisible(true)
-          )}
-        </>
-      );
-    }
-
-    if (active === "competitions") {
-      return (
-        <>
-          <View style={styles.sectionHeaderRow}>
-            <Text style={styles.section}>Competiciones & Cuadros</Text>
-            <TouchableOpacity
-              style={styles.smallAddBtn}
-              onPress={() => setCompetitionModalVisible(true)}
-            >
-              <Ionicons name="add" size={18} color="#07111f" />
-              <Text style={styles.smallAddBtnText}>Crear</Text>
-            </TouchableOpacity>
-          </View>
-          <Text style={styles.muted}>
-            Torneos, cuadros y combates entre competidores registrados.
-          </Text>
-
-          {loading && <ActivityIndicator color="#a6e22e" style={{ marginVertical: 20 }} />}
-          {!loading && rows.map((item) => listCard(item, active))}
-          {!loading && !rows.length && (
-            <Text style={styles.muted}>No hay torneos o combates registrados.</Text>
-          )}
-
-          {action("Crear torneo y generar bracket", "git-network-outline", () => {
-            setSelectedTournamentAthleteIds([]);
-            setTournamentModalVisible(true);
-          })}
-          {action("Programar Combate / Torneo", "trophy-outline", () =>
-            setCompetitionModalVisible(true)
           )}
         </>
       );
@@ -1026,7 +1137,7 @@ export default function TrainerApp({
           {liveTelemetry.map((athlete) => {
             const isLive = athlete.status === "LIVE" && athlete.currentBpm > 0;
             const bpm = athlete.currentBpm || 0;
-            const maxBpm = athlete.maxHeartRateBpm || 200;
+            const maxBpm = athlete.maxHeartRateBpm || 0;
             const pct = maxBpm > 0 && bpm > 0 ? Math.min(100, Math.round((bpm / maxBpm) * 100)) : 0;
             const zoneColor = athlete.zoneColor || "#64748b";
             const initials = (athlete.athleteName || "?").split(" ").map((n: string) => n[0]).slice(0, 2).join("");
@@ -1083,7 +1194,7 @@ export default function TrainerApp({
                         <Text style={{ color: "#64748b", fontSize: 12, fontWeight: "700" }}>PPM</Text>
                       </View>
                       <Text style={{ color: "#64748b", fontSize: 10 }}>
-                        {pct > 0 ? `${pct}% de FC Máx (${maxBpm})` : "Sin pulso activo"}
+                        {pct > 0 ? `${pct}% de FC Máx (${maxBpm})` : maxBpm <= 0 ? "FC máxima no disponible" : "Sin pulso activo"}
                       </Text>
                     </View>
                   </View>
@@ -1106,10 +1217,10 @@ export default function TrainerApp({
                 {athlete.blockTelemetry && (
                   <View style={{ backgroundColor: "#0d1f17", borderRadius: 10, padding: 10, marginBottom: 10, borderWidth: 1, borderColor: "#22c55e40" }}>
                     <Text style={{ color: "#4ade80", fontWeight: "800", fontSize: 11 }}>
-                      {athlete.blockTelemetry.trainingMode} · BLOQUE {athlete.blockTelemetry.currentBlock.index + 1}/{athlete.blockTelemetry.blocks.length}
+                      {athlete.blockTelemetry.trainingMode} · {athlete.blockTelemetry.awaitingBlock ? "SIN BLOQUE ACTIVO" : `BLOQUE ${athlete.blockTelemetry.currentBlock.index + 1}`}
                     </Text>
                     <Text style={{ color: "#f1f5f9", fontWeight: "700", fontSize: 13, marginTop: 4 }}>
-                      {athlete.blockTelemetry.currentBlock.title}
+                      {athlete.blockTelemetry.awaitingBlock ? "Elige otro bloque o finaliza el entreno" : attemptLabel(athlete.blockTelemetry.currentBlock)}
                     </Text>
                     <Text style={{ color: "#94a3b8", fontSize: 11, marginTop: 3 }}>
                       Media del bloque: {athlete.blockTelemetry.currentBlock.avgBpm || "—"} BPM · Máxima: {athlete.blockTelemetry.currentBlock.maxBpm || "—"} BPM
@@ -1117,7 +1228,7 @@ export default function TrainerApp({
                     {athlete.blockTelemetry.blocks.map((block: any, index: number) => (
                       <View key={block.id || index} style={{ flexDirection: "row", justifyContent: "space-between", marginTop: 6 }}>
                         <Text style={{ color: block.completed ? "#4ade80" : "#94a3b8", fontSize: 10 }}>
-                          {block.completed ? "✓" : index === athlete.blockTelemetry.currentBlock.index ? "▶" : "○"} {block.title}
+                          {block.completed ? "✓" : !athlete.blockTelemetry.awaitingBlock && block.id === athlete.blockTelemetry.currentBlock.id ? "▶" : "○"} {attemptLabel(block as any)} · ID {block.id}
                         </Text>
                         <Text style={{ color: "#94a3b8", fontSize: 10 }}>
                           {block.sampleCount ? `${block.avgBpm} / ${block.maxBpm} BPM` : "Esperando PPM"}
@@ -1181,6 +1292,7 @@ export default function TrainerApp({
   return (
     <SafeAreaView style={styles.safe}>
       <StatusBar style="light" />
+      <AppUpdates safe={active === 'dashboard' && !drawer && !(rows || []).some(row => row.status === 'IN_PROGRESS')} />
 
       {/* Barra Superior */}
       <View style={styles.header}>
@@ -1194,16 +1306,16 @@ export default function TrainerApp({
           </Text>
         </View>
 
-        {onSwitchToTelemetry && (
-          <TouchableOpacity
-            style={styles.headerIconBtn}
-            onPress={onSwitchToTelemetry}
-          >
-            <Ionicons name="speedometer-outline" size={22} color="#38bdf8" />
-          </TouchableOpacity>
-        )}
+        <TouchableOpacity
+          style={styles.headerIconBtn}
+          onPress={onSwitchToAthlete}
+          accessibilityRole="button"
+          accessibilityLabel="Abrir panel de atleta"
+        >
+          <Ionicons name="person-outline" size={22} color="#38bdf8" />
+        </TouchableOpacity>
 
-        <TouchableOpacity style={styles.headerIconBtn} onPress={handleLogout}>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Cerrar sesión" style={[styles.headerIconBtn, { minWidth: 48, minHeight: 48 }]} onPress={handleLogout}>
           <Ionicons name="log-out-outline" size={22} color="#ff8e8e" />
         </TouchableOpacity>
       </View>
@@ -1219,15 +1331,19 @@ export default function TrainerApp({
         <View style={styles.overlay}>
           <View style={styles.drawer}>
             <View style={styles.drawerTop}>
-              <View>
-                <Text style={styles.drawerTitle}>
-                  TKD HUB <Text style={styles.drawerAccent}>COACH</Text>
-                </Text>
-                <Text style={styles.drawerClub}>Club: {user.clubId || "General"}</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                <Image
+                  source={require("./assets/icon.png")}
+                  style={{ width: 40, height: 40, borderRadius: 10 }}
+                />
+                <View>
+                  <Text style={styles.drawerTitle}>
+                    TKDCORE <Text style={styles.drawerAccent}>COACH</Text>
+                  </Text>
+                  <Text style={styles.drawerClub}>Club: {user.clubId || "General"}</Text>
+                </View>
               </View>
-              <TouchableOpacity onPress={() => setDrawer(false)}>
-                <Ionicons name="close" size={26} color="#9bb0c4" />
-              </TouchableOpacity>
+              <CloseButton onPress={() => setDrawer(false)} />
             </View>
 
             <ScrollView style={{ marginTop: 12 }}>
@@ -1240,7 +1356,7 @@ export default function TrainerApp({
                   <Ionicons
                     name={icon}
                     size={21}
-                    color={active === key ? "#a6e22e" : "#9bb0c4"}
+                    color={active === key ? "#7dd3fc" : "#9bb0c4"}
                   />
                   <Text style={[styles.menuText, active === key && styles.menuTextActive]}>
                     {label}
@@ -1248,34 +1364,35 @@ export default function TrainerApp({
                 </TouchableOpacity>
               ))}
 
-              {onSwitchToTelemetry && (
-                <TouchableOpacity
-                  style={[styles.menuItem, { marginTop: 18, borderTopColor: "#17304a", borderTopWidth: 1 }]}
-                  onPress={() => {
-                    setDrawer(false);
-                    onSwitchToTelemetry();
-                  }}
-                >
-                  <Ionicons name="pulse" size={21} color="#38bdf8" />
-                  <Text style={[styles.menuText, { color: "#38bdf8" }]}>
-                    Telemetría BLE del atleta
-                  </Text>
-                </TouchableOpacity>
-              )}
+              <TouchableOpacity
+                style={[styles.menuItem, { marginTop: 18, borderTopColor: "#17304a", borderTopWidth: 1 }]}
+                onPress={() => {
+                  setDrawer(false);
+                  setActive("live-ppm");
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Abrir telemetría BLE en vivo del escuadrón"
+              >
+                <Ionicons name="pulse" size={21} color="#38bdf8" />
+                <Text style={[styles.menuText, { color: "#38bdf8" }]}>
+                  Telemetría BLE del atleta
+                </Text>
+              </TouchableOpacity>
             </ScrollView>
           </View>
         </View>
       </Modal>
 
+      <AthletePasswordDialog target={passwordTarget} onClose={() => setPasswordTarget(null)} />
+      <TrainingHeartRateDetail session={heartRateDetail as any} onClose={() => setHeartRateDetail(null)} />
+
       {/* MODAL: ALTA DE ATLETA */}
-      <Modal visible={athleteModalVisible} animationType="fade" transparent>
+      <Modal visible={athleteModalVisible} animationType="fade" transparent onRequestClose={() => setAthleteModalVisible(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Alta de Atleta WT</Text>
-              <TouchableOpacity onPress={() => setAthleteModalVisible(false)}>
-                <Ionicons name="close" size={24} color="#7890a8" />
-              </TouchableOpacity>
+              <Text style={styles.modalTitle}>{editingAthleteId ? "Editar Atleta WT" : "Alta de Atleta WT"}</Text>
+              <CloseButton onPress={() => setAthleteModalVisible(false)} />
             </View>
 
             <ScrollView>
@@ -1287,10 +1404,13 @@ export default function TrainerApp({
                 value={newAthleteName}
                 onChangeText={setNewAthleteName}
               />
+              <Text style={styles.fieldLabel}>Fecha de nacimiento (AAAA-MM-DD)</Text>
+              <TextInput style={styles.modalInput} placeholder="2000-05-20" placeholderTextColor="#7890a8" value={newAthleteBirth} onChangeText={setNewAthleteBirth} autoCapitalize="none" maxLength={10} accessibilityLabel="Fecha de nacimiento, año mes día" />
+              <Text style={styles.muted}>Se usa para estimar la FC máxima: 220 menos la edad. No es una medición.</Text>
 
               <Text style={styles.fieldLabel}>Categoría WT</Text>
               <View style={styles.pickerRow}>
-                {WT_CATEGORIES.slice(0, 6).map((cat) => (
+                {WT_CATEGORIES.map((cat) => (
                   <TouchableOpacity
                     key={cat}
                     style={[styles.pill, newAthleteCategory === cat && styles.pillActive]}
@@ -1305,7 +1425,7 @@ export default function TrainerApp({
 
               <Text style={styles.fieldLabel}>Grado / Cinturón</Text>
               <View style={styles.pickerRow}>
-                {BELT_RANKS.slice(0, 4).map((belt) => (
+                {BELT_RANKS.map((belt) => (
                   <TouchableOpacity
                     key={belt}
                     style={[styles.pill, newAthleteBelt === belt && styles.pillActive]}
@@ -1343,6 +1463,20 @@ export default function TrainerApp({
                 </View>
               </View>
 
+              {!!editingAthleteId && (
+                <>
+                  <Text style={styles.fieldLabel}>FC máxima personal (opcional)</Text>
+                  <TextInput
+                    style={styles.modalInput}
+                    placeholder="Medida; vacío = estimada por edad"
+                    placeholderTextColor="#7890a8"
+                    keyboardType="numeric"
+                    value={newAthleteMaxBpm}
+                    onChangeText={setNewAthleteMaxBpm}
+                  />
+                </>
+              )}
+
               <TouchableOpacity
                 style={styles.primary}
                 onPress={handleCreateAthlete}
@@ -1351,7 +1485,7 @@ export default function TrainerApp({
                 {savingAthlete ? (
                   <ActivityIndicator color="#07111f" />
                 ) : (
-                  <Text style={styles.primaryText}>Guardar Atleta</Text>
+                  <Text style={styles.primaryText}>{editingAthleteId ? "Guardar cambios" : "Guardar Atleta"}</Text>
                 )}
               </TouchableOpacity>
             </ScrollView>
@@ -1360,14 +1494,12 @@ export default function TrainerApp({
       </Modal>
 
       {/* MODAL: REGISTRAR SESIÓN */}
-      <Modal visible={trainingModalVisible} animationType="fade" transparent>
+      <Modal visible={trainingModalVisible} animationType="fade" transparent onRequestClose={() => setTrainingModalVisible(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Registrar Entrenamiento</Text>
-              <TouchableOpacity onPress={() => setTrainingModalVisible(false)}>
-                <Ionicons name="close" size={24} color="#7890a8" />
-              </TouchableOpacity>
+              <CloseButton onPress={() => setTrainingModalVisible(false)} />
             </View>
 
             <ScrollView>
@@ -1377,6 +1509,21 @@ export default function TrainerApp({
                 value={trainingTitle}
                 onChangeText={setTrainingTitle}
               />
+
+              <Text style={styles.fieldLabel}>Carpeta / tipo de entrenamiento</Text>
+              <View style={styles.pickerRow}>
+                {TRAINING_CATEGORIES.map((category) => (
+                  <TouchableOpacity
+                    key={category.id}
+                    style={[styles.pill, trainingType === category.type && styles.pillActive]}
+                    onPress={() => setTrainingType(category.type)}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: trainingType === category.type }}
+                  >
+                    <Text style={[styles.pillText, trainingType === category.type && styles.pillTextActive]}>{category.label}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
 
               <Text style={styles.fieldLabel}>Seleccionar Atleta</Text>
               <View style={styles.pickerRow}>
@@ -1440,15 +1587,85 @@ export default function TrainerApp({
         </View>
       </Modal>
 
+      <Modal
+        visible={Boolean(selectedTournamentBracket)}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setSelectedTournamentBracket(null)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalBox, { maxHeight: "88%" }]}>
+            <View style={styles.modalHeader}>
+              <View style={styles.flex}>
+                <Text style={styles.modalTitle}>Sorteo · {selectedTournamentBracket?.name || "Torneo"}</Text>
+                <Text style={styles.muted}>Combates agrupados por categoría y ronda.</Text>
+              </View>
+              <CloseButton onPress={() => setSelectedTournamentBracket(null)} />
+            </View>
+            <TouchableOpacity
+              style={[styles.secondaryBtn, { marginBottom: 10 }]}
+              onPress={() => selectedTournamentBracket && void shareTournamentRegistration(selectedTournamentBracket)}
+            >
+              <Ionicons name="share-social-outline" size={18} color="#38bdf8" />
+              <Text style={styles.secondaryBtnText}>Mandar enlace de inscripción</Text>
+            </TouchableOpacity>
+            <ScrollView>
+              {!selectedTournamentMatches.length ? (
+                <Text style={styles.muted}>
+                  No hay combates guardados para este sorteo. Si el torneo acaba de crearse, actualiza la lista e inténtalo de nuevo.
+                </Text>
+              ) : selectedTournamentMatches.map((match, index) => (
+                <View
+                  key={match.id || `${match.category}-${match.matchNumber}-${index}`}
+                  style={{ backgroundColor: "#102238", borderColor: "#203750", borderWidth: 1, borderRadius: 12, padding: 12, marginBottom: 8 }}
+                >
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={{ color: "#7dd3fc", fontSize: 10, fontWeight: "800" }}>
+                        {match.weightDivision || match.category || "SIN CATEGORÍA"}
+                      </Text>
+                      <Text style={{ color: "#a6e22e", fontSize: 10, fontWeight: "800", marginTop: 2 }}>
+                        {match.phase || `RONDA ${(Number(match.round) || 0) + 1}`}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <View style={{ backgroundColor: "#082f49", borderColor: "#0ea5e9", borderWidth: 1, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 5, alignItems: "center" }}>
+                        <Text style={{ color: "#7dd3fc", fontSize: 8, fontWeight: "900" }}>
+                          {match.isBye ? "PASE" : "COMBATE"}
+                        </Text>
+                        <Text style={{ color: "#f2f7fb", fontSize: 18, fontWeight: "900", lineHeight: 21 }}>
+                          {match.matchNumber || index + 1}
+                        </Text>
+                      </View>
+                      <View style={{ backgroundColor: "#422006", borderColor: "#d97706", borderWidth: 1, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 5, alignItems: "center" }}>
+                        <Text style={{ color: "#fcd34d", fontSize: 8, fontWeight: "900" }}>TAPIZ</Text>
+                        <Text style={{ color: "#fff7ed", fontSize: 18, fontWeight: "900", lineHeight: 21 }}>
+                          {match.tatamiNumber ?? match.tatami_number ?? selectedTournamentBracket?.tatami_number ?? "—"}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+                  <Text style={{ color: "#f2f7fb", fontSize: 14, fontWeight: "800", marginTop: 8 }}>
+                    {match.athleteName || "Por clasificar"}
+                  </Text>
+                  <Text style={{ color: "#64748b", fontSize: 11, marginVertical: 3 }}>VS</Text>
+                  <Text style={{ color: match.isBye ? "#fbbf24" : "#f2f7fb", fontSize: 14, fontWeight: "800" }}>
+                    {match.opponentName || "Por clasificar"}
+                  </Text>
+                </View>
+              ))}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
       {/* MODAL: CREAR COMPETICIÓN */}
-      <Modal visible={competitionModalVisible} animationType="fade" transparent>
+      <Modal visible={competitionModalVisible} animationType="fade" transparent onRequestClose={() => setCompetitionModalVisible(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Programar Combate</Text>
-              <TouchableOpacity onPress={() => setCompetitionModalVisible(false)}>
-                <Ionicons name="close" size={24} color="#7890a8" />
-              </TouchableOpacity>
+              <CloseButton onPress={() => setCompetitionModalVisible(false)} />
             </View>
 
             <ScrollView>
@@ -1531,9 +1748,7 @@ export default function TrainerApp({
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Crear torneo y bracket</Text>
-              <TouchableOpacity onPress={() => setTournamentModalVisible(false)}>
-                <Ionicons name="close" size={24} color="#7890a8" />
-              </TouchableOpacity>
+              <CloseButton onPress={() => setTournamentModalVisible(false)} />
             </View>
             <ScrollView>
               <Text style={styles.fieldLabel}>Nombre del torneo</Text>
@@ -1575,14 +1790,12 @@ export default function TrainerApp({
       </Modal>
 
       {/* MODAL: IA WORKOUT PLAN */}
-      <Modal visible={aiWorkoutModalVisible} animationType="fade" transparent>
+      <Modal visible={aiWorkoutModalVisible} animationType="fade" transparent onRequestClose={() => setAiWorkoutModalVisible(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Generador de Entrenamientos IA</Text>
-              <TouchableOpacity onPress={() => setAiWorkoutModalVisible(false)}>
-                <Ionicons name="close" size={24} color="#7890a8" />
-              </TouchableOpacity>
+              <CloseButton onPress={() => setAiWorkoutModalVisible(false)} />
             </View>
 
             <ScrollView>
@@ -1593,38 +1806,19 @@ export default function TrainerApp({
                 onChangeText={setAiObjective}
               />
 
-              <TouchableOpacity
-                style={styles.primary}
-                onPress={handleGenerateWorkout}
-                disabled={loadingAiPlan}
-              >
-                {loadingAiPlan ? (
-                  <ActivityIndicator color="#07111f" />
-                ) : (
-                  <Text style={styles.primaryText}>Generar con Motor de IA</Text>
-                )}
-              </TouchableOpacity>
-
-              {aiGeneratedPlan && (
-                <View style={styles.aiResultBox}>
-                  <Text style={styles.aiResultTitle}>Plan de Entrenamiento Personalizado</Text>
-                  <Text style={styles.aiResultText}>{aiGeneratedPlan}</Text>
-                </View>
-              )}
+              <AIWorkoutReview key={selectedAthleteId} athleteId={selectedAthleteId} objective={aiObjective} />
             </ScrollView>
           </View>
         </View>
       </Modal>
 
       {/* MODAL: IA REGLAMENTO WT RAG */}
-      <Modal visible={aiQuestionModalVisible} animationType="fade" transparent>
+      <Modal visible={aiQuestionModalVisible} animationType="fade" transparent onRequestClose={() => setAiQuestionModalVisible(false)}>
         <View style={styles.modalOverlay}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Consultor Reglamento WT</Text>
-              <TouchableOpacity onPress={() => setAiQuestionModalVisible(false)}>
-                <Ionicons name="close" size={24} color="#7890a8" />
-              </TouchableOpacity>
+              <CloseButton onPress={() => setAiQuestionModalVisible(false)} />
             </View>
 
             <ScrollView>
@@ -1693,26 +1887,28 @@ const styles = StyleSheet.create({
   muted: { color: "#9bb0c4", lineHeight: 20, fontSize: 13 },
   error: { color: "#ff8e8e", marginBottom: 12, fontWeight: "600" },
   primary: {
-    backgroundColor: "#a6e22e",
+    backgroundColor: "#0c2a43",
+    borderColor: "#17608a",
+    borderWidth: 1,
     padding: 16,
     borderRadius: 12,
     alignItems: "center",
     marginTop: 10,
   },
-  primaryText: { color: "#07111f", fontWeight: "900", fontSize: 15 },
+  primaryText: { color: "#bae6fd", fontWeight: "700", fontSize: 15 },
   secondaryBtn: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 8,
-    backgroundColor: "#102238",
-    borderColor: "#38bdf8",
+    backgroundColor: "#0d1f31",
+    borderColor: "#31516d",
     borderWidth: 1,
     padding: 14,
     borderRadius: 12,
     marginTop: 14,
   },
-  secondaryBtnText: { color: "#38bdf8", fontWeight: "700", fontSize: 14 },
+  secondaryBtnText: { color: "#7dd3fc", fontWeight: "700", fontSize: 14 },
 
   header: {
     paddingHorizontal: 16,
@@ -1737,7 +1933,9 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   smallAddBtn: {
-    backgroundColor: "#a6e22e",
+    backgroundColor: "#0c2a43",
+    borderColor: "#17608a",
+    borderWidth: 1,
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
@@ -1745,7 +1943,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 8,
   },
-  smallAddBtnText: { color: "#07111f", fontWeight: "800", fontSize: 12 },
+  smallAddBtnText: { color: "#bae6fd", fontWeight: "700", fontSize: 12 },
 
   metrics: { flexDirection: "row", gap: 10, marginBottom: 20, marginTop: 10 },
   metric: { flex: 1, backgroundColor: "#102238", borderRadius: 14, padding: 14 },
@@ -1788,14 +1986,16 @@ const styles = StyleSheet.create({
   readiness: { color: "#a6e22e", fontWeight: "800", fontSize: 13 },
   rosterTabs: { flexDirection: "row", gap: 8, marginVertical: 12 },
   rosterTab: { flex: 1, paddingVertical: 10, alignItems: "center", backgroundColor: "#102238", borderRadius: 8, borderWidth: 1, borderColor: "#203750" },
-  rosterTabActive: { backgroundColor: "#a6e22e", borderColor: "#a6e22e" },
+  rosterTabActive: { backgroundColor: "#0c2a43", borderColor: "#17608a" },
   rosterTabText: { color: "#b2c4d5", fontSize: 12, fontWeight: "700" },
-  rosterTabTextActive: { color: "#07111f" },
-  roleToggle: { paddingHorizontal: 8, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: "#38bdf8", marginLeft: 8 },
+  rosterTabTextActive: { color: "#bae6fd" },
+  roleToggle: { paddingHorizontal: 8, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: "#31516d", marginLeft: 8, backgroundColor: "#102238" },
   roleToggleText: { color: "#7dd3fc", fontSize: 10, fontWeight: "700" },
 
   action: {
-    backgroundColor: "#a6e22e",
+    backgroundColor: "#0c2a43",
+    borderColor: "#17608a",
+    borderWidth: 1,
     borderRadius: 12,
     padding: 15,
     flexDirection: "row",
@@ -1803,10 +2003,10 @@ const styles = StyleSheet.create({
     gap: 12,
     marginTop: 10,
   },
-  actionText: { color: "#07111f", fontWeight: "800", fontSize: 14 },
+  actionText: { color: "#bae6fd", fontWeight: "700", fontSize: 14 },
   actionDark: {
     backgroundColor: "#102238",
-    borderColor: "#a6e22e",
+    borderColor: "#31516d",
     borderWidth: 1,
     borderRadius: 12,
     padding: 14,
@@ -1815,13 +2015,13 @@ const styles = StyleSheet.create({
     gap: 12,
     marginTop: 10,
   },
-  actionDarkText: { color: "#a6e22e", fontWeight: "800", fontSize: 14 },
+  actionDarkText: { color: "#7dd3fc", fontWeight: "700", fontSize: 14 },
 
   switchBar: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "#0d2847",
-    borderColor: "#38bdf8",
+    backgroundColor: "#102238",
+    borderColor: "#31516d",
     borderWidth: 1,
     borderRadius: 14,
     padding: 14,
@@ -1871,9 +2071,9 @@ const styles = StyleSheet.create({
     borderRadius: 11,
     marginBottom: 4,
   },
-  menuActive: { backgroundColor: "#17304a", borderColor: "#31516d", borderWidth: 1 },
+  menuActive: { backgroundColor: "#102238", borderColor: "#31516d", borderWidth: 1 },
   menuText: { color: "#b2c4d5", fontSize: 14, fontWeight: "600" },
-  menuTextActive: { color: "#a6e22e", fontWeight: "800" },
+  menuTextActive: { color: "#7dd3fc", fontWeight: "700" },
 
   // Modales
   modalOverlay: {
@@ -1917,9 +2117,9 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 8,
   },
-  pillActive: { backgroundColor: "#a6e22e", borderColor: "#a6e22e" },
+  pillActive: { backgroundColor: "#0c2a43", borderColor: "#17608a" },
   pillText: { color: "#b2c4d5", fontSize: 11, fontWeight: "700" },
-  pillTextActive: { color: "#07111f" },
+  pillTextActive: { color: "#bae6fd" },
 
   aiResultBox: {
     backgroundColor: "#102238",

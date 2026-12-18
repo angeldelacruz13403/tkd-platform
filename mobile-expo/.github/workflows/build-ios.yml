@@ -1,0 +1,130 @@
+name: Build iOS (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CI: 1
+  EXPO_NO_TELEMETRY: 1
+
+jobs:
+  build-ios:
+    name: Build unsigned .ipa
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node (npm cache)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Toolchain versions
+        run: |
+          node --version
+          npm --version
+          xcodebuild -version
+          pod --version
+
+      - name: Install dependencies (reproducible)
+        run: npm ci
+
+      - name: Expo prebuild (iOS)
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Disable code signing in Podfile
+        run: node scripts/ci/disable-ios-codesign.js ios/Podfile
+
+      - name: Install CocoaPods
+        working-directory: ios
+        run: pod install
+
+      - name: Detect workspace and scheme
+        id: xcode
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
+          if [ -z "$WORKSPACE" ]; then
+            echo "::error::No se encontró ningún .xcworkspace en ios/"
+            exit 1
+          fi
+          SCHEME=$(xcodebuild -list -json -workspace "$WORKSPACE" \
+            | jq -r '.workspace.schemes[]' | grep -v '^Pods' | head -n 1)
+          if [ -z "$SCHEME" ]; then
+            SCHEME=$(basename "$(ls -d *.xcodeproj | head -n 1)" .xcodeproj)
+          fi
+          echo "workspace=$WORKSPACE" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+          echo "Workspace: $WORKSPACE | Scheme: $SCHEME"
+
+      - name: Build Release (iphoneos, unsigned)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -workspace "${{ steps.xcode.outputs.workspace }}" \
+            -scheme "${{ steps.xcode.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee xcodebuild.log
+
+      - name: Package .ipa
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::No se encontró ningún .app en build/Build/Products/Release-iphoneos"
+            exit 1
+          fi
+          rm -rf build/Payload app-ios.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -qry ../app-ios.ipa Payload
+          cd ..
+          ls -lh app-ios.ipa
+          unzip -l app-ios.ipa | head -n 20
+
+      - name: Upload app-ios.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-ios-ipa
+          path: ios/app-ios.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload xcodebuild log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ios/xcodebuild.log
+          if-no-files-found: ignore

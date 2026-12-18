@@ -1,0 +1,91 @@
+name: Build iOS IPA without signing
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: mobile-expo
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Node.js 24 and configure npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: mobile-expo/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate native iOS project
+        env:
+          CI: '1'
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Disable CocoaPods signing and install pods
+        run: |
+          node ../.github/scripts/patch-ios-podfile.cjs ios/Podfile
+          cd ios
+          pod install
+
+      - name: Build unsigned application
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd ios
+          shopt -s nullglob
+          workspaces=(*.xcworkspace)
+          projects=(*.xcodeproj)
+          if [[ ${#workspaces[@]} -ne 1 || ${#projects[@]} -ne 1 ]]; then
+            echo "::error::Se esperaba un workspace y un proyecto de aplicación en ios."
+            exit 1
+          fi
+          scheme="${projects[0]%.xcodeproj}"
+          xcodebuild build \
+            -workspace "${workspaces[0]}" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(ios/build/Build/Products/Release-iphoneos/*.app)
+          if [[ ${#apps[@]} -ne 1 || ! -d "${apps[0]:-}" ]]; then
+            echo "::error::Se esperaba una única aplicación Release para iPhone."
+            exit 1
+          fi
+          rm -rf ios/build/Payload ios/app-ios.ipa
+          mkdir -p ios/build/Payload
+          cp -R "${apps[0]}" ios/build/Payload/
+          cd ios/build
+          zip -qry ../app-ios.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-ios-ipa
+          path: mobile-expo/ios/app-ios.ipa
+          if-no-files-found: error

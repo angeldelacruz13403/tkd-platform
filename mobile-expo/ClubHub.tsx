@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -11,6 +11,8 @@ import {
   View,
 } from "react-native";
 import { fetchApi, fetchAthletesFromApi } from "./api";
+import { classTrainingReadOnlyText } from './training-document';
+import GamificationProgram from './GamificationProgram';
 
 type HubSection = "classes" | "finance" | "videos" | "gamification";
 type HubRole = "ADMIN" | "COACH" | "CLUB" | "ATHLETE";
@@ -38,6 +40,9 @@ export default function ClubHub({ athleteId, clubId, role = "ATHLETE", onBack }:
   const [catalog, setCatalog] = useState<RecordItem[]>([]);
   const [athletes, setAthletes] = useState<AthleteItem[]>([]);
   const [selectedAthleteId, setSelectedAthleteId] = useState(athleteId || "");
+  const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const profileOffset = useRef(0);
+  const profileRequested = useRef(false);
   const [summary, setSummary] = useState<RecordItem | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -331,8 +336,14 @@ export default function ClubHub({ athleteId, clubId, role = "ATHLETE", onBack }:
     current.includes(id) ? current.filter((memberId) => memberId !== id) : [...current, id],
   );
 
+  const revealProfile = () => {
+    if (!profileRequested.current || loading) return;
+    scroll.current?.scrollTo({y: profileOffset.current, animated: true});
+    profileRequested.current = false;
+  };
+
   return (
-    <ScrollView contentContainerStyle={styles.screen}>
+    <ScrollView ref={scroll} contentContainerStyle={styles.screen} onContentSizeChange={revealProfile}>
       <View style={styles.heading}>
         {onBack && <TouchableOpacity onPress={onBack}><Text style={styles.link}>‹ Volver</Text></TouchableOpacity>}
         <Text style={styles.title}>Mi club</Text>
@@ -352,19 +363,7 @@ export default function ClubHub({ athleteId, clubId, role = "ATHLETE", onBack }:
         ))}
       </ScrollView>
 
-      {section === "gamification" && canManage && (
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>Alumno seleccionado</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            {athletes.map((athlete) => (
-              <TouchableOpacity key={athlete.id} onPress={() => setSelectedAthleteId(athlete.id)}
-                style={[styles.choice, selectedAthleteId === athlete.id && styles.choiceActive]}>
-                <Text style={styles.choiceText}>{athlete.fullName || athlete.name || athlete.id}</Text>
-              </TouchableOpacity>
-            ))}
-          </ScrollView>
-        </View>
-      )}
+      {section === "gamification" && <GamificationProgram athleteId={canManage ? selectedAthleteId : athleteId} clubId={targetClubId} onProfile={canManage ? id => {profileRequested.current = true; setSelectedAthleteId(id); scroll.current?.scrollTo({y: profileOffset.current, animated: true});} : undefined} />}
 
       {section === "classes" && canManage && (
         <View style={styles.card}>
@@ -432,11 +431,11 @@ export default function ClubHub({ athleteId, clubId, role = "ATHLETE", onBack }:
       )}
 
       {section === "gamification" && canManage && (
-        <View style={styles.card}>
+        <View style={styles.card} onLayout={event => {profileOffset.current = event.nativeEvent.layout.y; revealProfile();}}>
           <Text style={styles.cardTitle}>Gamificación · {selectedAthleteName}</Text>
           <Text style={styles.body}>Estado: {summary?.enabled ? "Activada" : "No activada"}</Text>
-          <ActionButton label={summary?.enabled ? "Desactivar gamificación" : "Activar gamificación"}
-            onPress={() => void setGamificationEnabled(!summary?.enabled)} saving={saving} />
+          <ActionButton label={summary?.configuredEnabled ? "Desactivar gamificación" : "Activar gamificación"}
+            onPress={() => void setGamificationEnabled(!summary?.configuredEnabled)} saving={saving} />
           <TextInput value={guardianName} onChangeText={setGuardianName} placeholder="Nombre del tutor (menores)" placeholderTextColor="#64748b" style={styles.input} />
           <TextInput value={guardianEmail} onChangeText={setGuardianEmail} placeholder="Email del tutor" placeholderTextColor="#64748b" keyboardType="email-address" autoCapitalize="none" style={styles.input} />
           <ActionButton label="Solicitar consentimiento" onPress={requestConsent} saving={saving} />
@@ -456,6 +455,26 @@ export default function ClubHub({ athleteId, clubId, role = "ATHLETE", onBack }:
           {canManage && <Text style={styles.body}>Cuotas pendientes: {Number(summary.pending || 0).toFixed(2)} €</Text>}
         </View>
       )}
+      {!loading && !error && section === "gamification" && summary?.enabled && summary.xp && (() => {
+        const xp = summary.xp;
+        const currentLevel = xp.currentLevel;
+        const nextLevel = xp.nextLevel;
+        const progress = Math.max(0, Math.min(1, Number(xp.progress) || 0));
+        return (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>XP DE ENTRENAMIENTO</Text>
+            <Text style={styles.xpTotal}>{xp.totalXp} XP</Text>
+            <Text style={styles.body}>Nivel {currentLevel.level} · {currentLevel.name}</Text>
+            <View style={styles.progressTrack}>
+              <View style={[styles.progressFill, { width: `${Math.round(progress * 100)}%` }]} />
+            </View>
+            {nextLevel ? (
+              <Text style={styles.body}>Siguiente: nivel {nextLevel.level} · {nextLevel.name} · faltan {xp.xpToNextLevel} XP</Text>
+            ) : <Text style={styles.body}>Has alcanzado el nivel máximo.</Text>}
+            <Text style={styles.body}>Sesiones: {xp.completedSessions} × 10 XP · Drills: {xp.completedDrills} × 5 XP · {items.length} logros</Text>
+          </View>
+        );
+      })()}
       {!loading && !error && section === "gamification" && summary?.consent && (
         <Text style={styles.body}>Consentimiento: {summary.consent.status}
           {summary.consent.consentExpiresAt ? ` · Vence ${new Date(summary.consent.consentExpiresAt).toLocaleDateString()}` : ""}
@@ -476,9 +495,12 @@ export default function ClubHub({ athleteId, clubId, role = "ATHLETE", onBack }:
                   : item.note || item.description || ""}
           </Text>
           {section === "classes" && item.sessions?.map((session: RecordItem) => (
-            <Text key={session.id} style={styles.sessionLine}>
-              {new Date(session.scheduledAt).toLocaleString()} · {session.title} · {session.durationMinutes} min
-            </Text>
+            <View key={session.id}>
+              <Text style={styles.sessionLine}>
+                {new Date(session.scheduledAt).toLocaleString()} · {session.title} · {session.durationMinutes} min
+              </Text>
+              <Text style={styles.body}>{classTrainingReadOnlyText(session)}</Text>
+            </View>
           ))}
           {section === "videos" && (
             <ActionButton label="Abrir vídeo privado" onPress={() => void openVideo(item)} />
@@ -530,6 +552,9 @@ const styles = StyleSheet.create({
   tabTextActive: { color: "#e0f2fe" },
   card: { backgroundColor: "#0b1220", borderRadius: 14, borderWidth: 1, borderColor: "#1e293b", padding: 14, gap: 9 },
   cardTitle: { color: "#f8fafc", fontSize: 14, fontWeight: "800" },
+  xpTotal: { color: "#a6e22e", fontSize: 28, fontWeight: "900" },
+  progressTrack: { height: 8, backgroundColor: "#1e293b", borderRadius: 4, overflow: "hidden", marginVertical: 4 },
+  progressFill: { height: "100%", backgroundColor: "#38bdf8", borderRadius: 4 },
   body: { color: "#cbd5e1", fontSize: 12, lineHeight: 18 },
   sessionLine: { color: "#7dd3fc", fontSize: 11, lineHeight: 16 },
   label: { color: "#94a3b8", fontSize: 11, fontWeight: "700" },

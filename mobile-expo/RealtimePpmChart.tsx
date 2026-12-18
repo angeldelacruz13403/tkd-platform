@@ -30,7 +30,7 @@ function getZoneInfo(bpm: number, maxBpm: number) {
 
 export default function RealtimePpmChart({
   currentBpm,
-  maxBpm = 200,
+  maxBpm = 0,
   restingBpm = 55,
   activeZoneColor = '#38bdf8',
   isLive = true,
@@ -97,6 +97,7 @@ export default function RealtimePpmChart({
       {/* Caja del Gráfico con Rejilla */}
       <View style={[styles.chartBox, { height }]}>
         {/* Líneas guía de Zonas Cardíacas */}
+        {maxBpm > 0 && <>
         <View style={[styles.guideline, { bottom: `${((maxBpm * 0.9 - minVal) / range) * 100}%`, borderColor: '#ef444440' }]}>
           <Text style={[styles.guidelineLabel, { color: '#ef4444' }]}>90% Z5 (Asalto)</Text>
         </View>
@@ -106,8 +107,9 @@ export default function RealtimePpmChart({
         <View style={[styles.guideline, { bottom: `${((maxBpm * 0.7 - minVal) / range) * 100}%`, borderColor: '#eab30825' }]}>
           <Text style={[styles.guidelineLabel, { color: '#eab308' }]}>70% Z3</Text>
         </View>
+        </>}
 
-        {/* Barras dinámicas del electrocardiograma / evolución */}
+        {/* Barras dinámicas
         <View style={styles.barsContainer}>
           {samples.map((point, index) => {
             const isLast = index === samples.length - 1;

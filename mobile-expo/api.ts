@@ -1,11 +1,18 @@
+import type { TrainingBlockTelemetry } from './training-execution';
 /**
- * TKD Global Hub - Cliente de API REST para Vercel & Supabase
+ * TKDCore - Cliente de API REST del panel y Supabase
  */
 
-export const DEFAULT_VERCEL_API = "https://tkdcore.vercel.app/api/v1";
+import type { AITrainingPlanRecord, AIWeeklyPlan, ScheduledTraining, ScheduledTrainingBlock } from "./ai-workout";
+import { assertAdvancedBlocksSaved, readSavedAdvanced } from './saved-tabata';
+import { isCompleteTabataConfig } from './ai-workout';
+import appConfig from './app.json';
 
-let activeApiUrl = DEFAULT_VERCEL_API;
+export const DEFAULT_API_URL = appConfig.expo.extra.apiUrl;
+
+let activeApiUrl = DEFAULT_API_URL;
 let activeToken = "";
+let tokenRevision = 0;
 
 export const setApiUrl = (url: string) => {
   if (url && url.trim().length > 0) {
@@ -15,7 +22,9 @@ export const setApiUrl = (url: string) => {
 
 export const getApiUrl = () => activeApiUrl;
 
-export const setApiToken = (token: string) => { activeToken = token; };
+export const setApiToken = (token: string) => { activeToken = token; tokenRevision++; };
+
+export const getApiToken = () => activeToken;
 
 const apiHeaders = (): Record<string, string> => activeToken ? { Authorization: `Bearer ${activeToken}` } : {};
 
@@ -54,6 +63,56 @@ export async function loginToApi(identifier: string, password: string) {
   };
 }
 
+export async function registerAthleteInApi(params: {
+  fullName: string;
+  username: string;
+  password: string;
+  dateOfBirth: string;
+}) {
+  const res = await fetch(`${activeApiUrl}/auth/register-athlete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "No se pudo crear la cuenta.");
+  }
+  return { user: data.user, token: data.token, profile: data.profile };
+}
+
+export async function refreshApiSession(expectedUserId: string): Promise<Awaited<ReturnType<typeof loginToApi>>> {
+  const revision = tokenRevision;
+  const data = await fetchApi('auth/session');
+  if (!data.token || !data.user?.id || !data.user?.role || !data.profile) throw new Error('La sesión recibida no es válida.');
+  if (data.user.id !== expectedUserId) throw new Error('La sesión no corresponde a la cuenta actual.');
+  if (revision !== tokenRevision) throw new Error('La sesión cambió durante la actualización.');
+  setApiToken(data.token);
+  return { user: data.user, token: data.token, profile: data.profile };
+}
+
+export async function fetchOwnAthleteProfile() {
+  const data = await fetchApi("athletes/me");
+  return data.data as { id: string; clubId: string; clubAccess: boolean; declaredClubName: string; profileCompleted: boolean; gender: string; category: string; beltRank: string; weightKg: number; heightCm: number };
+}
+
+export async function saveOwnAthleteProfile(profile: {
+  gender: "M" | "F";
+  category: string;
+  beltRank: string;
+  weightKg: number;
+  heightCm: number;
+  email?: string;
+  phone?: string;
+  declaredClubName?: string;
+}) {
+  return fetchApi("athletes/me", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(profile),
+  });
+}
+
 export async function fetchAthletesFromApi() {
   const res = await fetch(`${activeApiUrl}/athletes`, { headers: apiHeaders() });
   const data = await res.json();
@@ -65,9 +124,39 @@ export async function fetchAthletesFromApi() {
   return data.data || [];
 }
 
-export async function fetchTrainingHistoryFromApi() {
+export async function fetchTrainingHistoryFromApi(): Promise<ScheduledTraining[]> {
   const data = await fetchApi("trainings");
-  return Array.isArray(data.data) ? data.data : [];
+  return Array.isArray(data.data) ? data.data as ScheduledTraining[] : [];
+}
+
+export async function updateTrainingInApi(params: {
+  id: string;
+  blocks: ScheduledTrainingBlock[];
+}): Promise<{ success: boolean; data: ScheduledTraining }> {
+  for (const block of params.blocks) {
+    if (block.tabata?.advanced === undefined) continue;
+    readSavedAdvanced(block.tabata);
+    if (!isCompleteTabataConfig(block.tabata)) throw new Error('Completa los parámetros básicos obligatorios del Tabata avanzado.');
+  }
+  const result = await fetchApi("trainings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  assertAdvancedBlocksSaved(params.blocks, result.data?.blocks);
+  return result;
+}
+
+export async function deleteTrainingInApi(id: string) {
+  return fetchApi(`trainings?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function postponeTrainingInApi(id: string, date: string) {
+  return fetchApi("trainings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, operation: "postpone", date }),
+  });
 }
 
 export async function fetchPublishedAIPlans(athleteId: string) {
@@ -95,6 +184,7 @@ export async function updateAthleteCorrectiveWork(params: {
 
 export async function createAthleteInApi(athlete: {
   fullName: string;
+  dateOfBirth?: string;
   category?: string;
   beltRank?: string;
   weightKg?: number;
@@ -106,6 +196,22 @@ export async function createAthleteInApi(athlete: {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(athlete),
+  });
+}
+
+export async function updateAthleteInApi(id: string, updates: {
+  fullName?: string;
+  dateOfBirth?: string;
+  category?: string;
+  beltRank?: string;
+  weightKg?: number;
+  heightCm?: number;
+  maxHeartRateBpm?: number;
+}) {
+  return fetchApi("athletes", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, ...updates }),
   });
 }
 
@@ -159,7 +265,10 @@ export async function createTournamentInApi(tournament: {
   });
 }
 
-export async function generateWorkoutPlanFromApi(athleteId: string, objective: string) {
+export async function generateWorkoutPlanFromApi(
+  athleteId: string,
+  objective: string
+): Promise<{ success: boolean; data: AITrainingPlanRecord }> {
   const today = new Date();
   const weekStart = new Date(Date.UTC(
     today.getFullYear(),
@@ -173,8 +282,21 @@ export async function generateWorkoutPlanFromApi(athleteId: string, objective: s
   });
 }
 
+export async function updateAITrainingPlanInApi(params: {
+  athleteId: string;
+  planId: string;
+  plan?: AIWeeklyPlan;
+  status?: AITrainingPlanRecord["status"];
+}): Promise<{ success: boolean; data: AITrainingPlanRecord }> {
+  return fetchApi("ai/plans", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+}
+
 /**
- * Consulta la IA de combate alojada en Vercel
+ * Consulta la IA de combate del servidor
  */
 export async function requestAICoachAdvice(params: {
   athleteId: string;
@@ -219,7 +341,7 @@ export async function requestAICoachAdvice(params: {
       }
     }
   } catch {
-    console.log("Conexión con Vercel no disponible o modo offline. Usando motor local.");
+    console.log("Conexión con el servidor no disponible o modo offline. Usando motor local.");
   }
 
   const bpm = params.currentBpm || 0;
@@ -305,32 +427,8 @@ export async function streamLiveTelemetryToCloud(telemetry: {
   batteryLevel?: number | null;
   clubId?: string;
   coachId?: string;
-  blockTelemetry?: {
-    sessionId: string;
-    startedAt: string;
-    trainingMode: string;
-    currentBlock: {
-      id: string;
-      title: string;
-      durationMinutes: number;
-      elapsedSeconds: number;
-      avgBpm: number;
-      maxBpm: number;
-      sampleCount: number;
-      completed: boolean;
-      index: number;
-    };
-    blocks: Array<{
-      id: string;
-      title: string;
-      durationMinutes: number;
-      elapsedSeconds: number;
-      avgBpm: number;
-      maxBpm: number;
-      sampleCount: number;
-      completed: boolean;
-    }>;
-  };
+  blockTelemetry?: TrainingBlockTelemetry | null;
+  expectedAttemptId?: string;
 }): Promise<{ ok: boolean; status?: number; error?: string }> {
   try {
     const controller = new AbortController();

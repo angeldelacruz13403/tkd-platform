@@ -1,12 +1,15 @@
 import React, { useState, useEffect, useCallback } from "react";
 import {
-  SafeAreaView, ScrollView, StyleSheet, Text, TouchableOpacity,
+  ScrollView, StyleSheet, Text, TouchableOpacity,
   View, ActivityIndicator, RefreshControl,
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import { fetchApi, fetchLiveTelemetryFromApi } from "./api";
 import ClubHub from "./ClubHub";
+import AdminPlans from "./AdminPlans";
+import AppUpdates from './AppUpdates';
 
 export type AdminUser = { id: string; name?: string; email?: string; role?: string; };
 
@@ -30,7 +33,7 @@ export default function AdminApp({ user, onLogout }: { user: AdminUser; onLogout
   const [liveFeed, setLiveFeed] = useState<LiveTelemetryRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [activeSection, setActiveSection] = useState<"overview"|"live"|"club"|"account">("overview");
+  const [activeSection, setActiveSection] = useState<"overview"|"live"|"club"|"plans"|"account">("overview");
 
   const loadStats = useCallback(async () => {
     try {
@@ -52,21 +55,22 @@ export default function AdminApp({ user, onLogout }: { user: AdminUser; onLogout
   return (
     <SafeAreaView style={s.safe}>
       <StatusBar style="light" />
+      <AppUpdates safe={activeSection === 'account'} />
       <View style={s.header}>
         <View>
           <Text style={s.headerRole}>ADMINISTRADOR</Text>
           <Text style={s.headerName}>{user.name || user.email || "Admin"}</Text>
         </View>
-        <TouchableOpacity style={s.logoutBtn} onPress={onLogout}>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Cerrar sesión" style={s.logoutBtn} onPress={onLogout}>
           <Ionicons name="log-out-outline" size={22} color={C.accent} />
         </TouchableOpacity>
       </View>
 
       <View style={s.tabs}>
-        {(["overview","live","club","account"] as const).map(tab => (
+        {(["overview","live","club","plans","account"] as const).map(tab => (
           <TouchableOpacity key={tab} style={[s.tab, activeSection===tab && s.tabActive]} onPress={()=>setActiveSection(tab)}>
-            <MaterialCommunityIcons name={tab==="overview"?"view-dashboard":tab==="live"?"pulse":tab==="club"?"domain":"account-circle"} size={16} color={activeSection===tab?C.accent:C.muted} />
-            <Text style={[s.tabLabel, activeSection===tab && s.tabLabelActive]}>{tab==="overview"?"Resumen":tab==="live"?"En Vivo":tab==="club"?"Mi Club":"Cuenta"}</Text>
+            <MaterialCommunityIcons name={tab==="overview"?"view-dashboard":tab==="live"?"pulse":tab==="club"?"domain":tab==="plans"?"tag-multiple":"account-circle"} size={16} color={activeSection===tab?C.accent:C.muted} />
+            <Text style={[s.tabLabel, activeSection===tab && s.tabLabelActive]}>{tab==="overview"?"Resumen":tab==="live"?"En Vivo":tab==="club"?"Mi Club":tab==="plans"?"Planes":"Cuenta"}</Text>
           </TouchableOpacity>
         ))}
       </View>
@@ -93,7 +97,7 @@ export default function AdminApp({ user, onLogout }: { user: AdminUser; onLogout
             <Text style={s.sectionTitle}>🔗 Acceso Rápido</Text>
             {[
               {icon:"web" as const,label:"Panel Web de Administración",sub:"tkdcore.vercel.app",color:C.blue},
-              {icon:"database" as const,label:"Base de Datos Supabase",sub:"supabase.com → TKD Global Hub",color:C.gold},
+              {icon:"database" as const,label:"Base de Datos Supabase",sub:"supabase.com → TKDCore",color:C.gold},
               {icon:"api" as const,label:"API REST",sub:"tkdcore.vercel.app/api/v1",color:C.green},
             ].map(item=>(
               <View key={item.label} style={s.infoCard}>
@@ -145,6 +149,7 @@ export default function AdminApp({ user, onLogout }: { user: AdminUser; onLogout
             </TouchableOpacity>
           </>}
           {activeSection==="club" && <ClubHub role="ADMIN" />}
+                    {activeSection==="plans" && <AdminPlans />}
           <View style={{height:40}} />
         </ScrollView>
       )}
@@ -157,7 +162,7 @@ const s = StyleSheet.create({
   header:{flexDirection:"row",alignItems:"center",justifyContent:"space-between",paddingHorizontal:20,paddingVertical:16,borderBottomWidth:1,borderBottomColor:C.border},
   headerRole:{fontSize:10,color:C.accent,fontWeight:"800",letterSpacing:2},
   headerName:{fontSize:18,color:C.text,fontWeight:"700",marginTop:2},
-  logoutBtn:{width:40,height:40,borderRadius:20,backgroundColor:C.surface,alignItems:"center",justifyContent:"center",borderWidth:1,borderColor:C.border},
+  logoutBtn:{width:48,height:48,borderRadius:20,backgroundColor:C.surface,alignItems:"center",justifyContent:"center",borderWidth:1,borderColor:C.border},
   tabs:{flexDirection:"row",backgroundColor:C.card,borderBottomWidth:1,borderBottomColor:C.border},
   tab:{flex:1,flexDirection:"row",alignItems:"center",justifyContent:"center",paddingVertical:12,gap:5,borderBottomWidth:2,borderBottomColor:"transparent"},
   tabActive:{borderBottomColor:C.accent},

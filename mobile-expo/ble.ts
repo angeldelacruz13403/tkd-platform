@@ -1,5 +1,5 @@
 /**
- * ble.ts — Módulo BLE para COOSPO HW9 y pulsómetros compatibles
+ * ble.ts — Módulo BLE de diagnóstico para HONOR Band 7 y sensores compatibles, incluido COOSPO HW9
  *
  * Protocolo: Bluetooth Heart Rate Service (UUID 0x180D)
  * Característica: Heart Rate Measurement (UUID 0x2A37)
@@ -14,7 +14,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Platform, PermissionsAndroid, AppState } from 'react-native';
-import { BleManager, Device, Characteristic, State } from 'react-native-ble-plx';
+import { BleManager, Device, Characteristic, State, Subscription } from 'react-native-ble-plx';
 import { Buffer } from 'buffer';
 
 // ─── UUIDs estándar BLE ───────────────────────────────────────────────────────
@@ -46,15 +46,52 @@ export interface BleHeartRateState {
 }
 
 let bleManagerInstance: BleManager | null = null;
+let bleManagerInitError: string | null = null;
 
 function getBleManager(): BleManager | null {
   if (bleManagerInstance) return bleManagerInstance;
   try {
     bleManagerInstance = new BleManager();
+    bleManagerInitError = null;
     return bleManagerInstance;
   } catch (err) {
-    console.log('[BLE] Módulo nativo no disponible en Expo Go. Activando simulador de pruebas.');
+    bleManagerInitError = err instanceof Error ? err.message : String(err);
+    console.warn('[BLE] No se pudo inicializar BleManager:', bleManagerInitError);
     return null;
+  }
+}
+
+function normalizeUuid(uuid: string): string {
+  const compact = uuid.replace(/-/g, '').toLowerCase();
+  if (compact.length === 4) return `0000${compact}00001000800000805f9b34fb`;
+  if (compact.length === 8) return `${compact}00001000800000805f9b34fb`;
+  return compact;
+}
+
+export function advertisesHeartRateService(device: Device): boolean {
+  return (device.serviceUUIDs || []).some(
+    (uuid) => normalizeUuid(uuid) === normalizeUuid(HR_SERVICE_UUID)
+  );
+}
+
+async function verifyHeartRateGatt(device: Device): Promise<void> {
+  const services = await device.services();
+  const heartRateService = services.find(
+    (service) => normalizeUuid(service.uuid) === normalizeUuid(HR_SERVICE_UUID)
+  );
+  if (!heartRateService) {
+    throw new Error('El dispositivo no expone el servicio Heart Rate estándar (180D).');
+  }
+
+  const characteristics = await device.characteristicsForService(HR_SERVICE_UUID);
+  const measurement = characteristics.find(
+    (characteristic) => normalizeUuid(characteristic.uuid) === normalizeUuid(HR_MEASUREMENT_UUID)
+  );
+  if (!measurement) {
+    throw new Error('El servicio 180D no contiene la característica Heart Rate Measurement (2A37).');
+  }
+  if (!measurement.isNotifiable && !measurement.isIndicatable) {
+    throw new Error('La característica 2A37 no admite notificaciones ni indicaciones.');
   }
 }
 
@@ -63,14 +100,16 @@ function getBleManager(): BleManager | null {
 //   Bit 0: 0 = BPM es uint8, 1 = BPM es uint16
 //   Bit 4: 1 = RR-intervals presentes
 // Byte 1 (o 1-2 si uint16): BPM
-function parseHeartRateMeasurement(base64Value: string): number {
+function parseHeartRateMeasurement(base64Value: string): number | null {
   const bytes = Buffer.from(base64Value, 'base64');
+  if (bytes.length < 2) return null;
   const flags = bytes[0];
   const isUint16 = (flags & 0x01) !== 0;
+  if (isUint16 && bytes.length < 3) return null;
   const bpm = isUint16
     ? bytes.readUInt16LE(1)  // Little-endian 16-bit
     : bytes[1];              // 8-bit
-  return bpm;
+  return Number.isInteger(bpm) && bpm > 0 && bpm <= 300 ? bpm : null;
 }
 
 // ─── Permisos Android ─────────────────────────────────────────────────────────
@@ -113,8 +152,11 @@ export function useBleHeartRate(): BleHeartRateState {
   const connectedDeviceRef = useRef<Device | null>(null);
   const lastConnectedDeviceRef = useRef<Device | null>(null); // Remember last device for reconnect
   const subscriptionRef = useRef<ReturnType<Characteristic['monitor']> | null>(null);
+  const disconnectSubscriptionRef = useRef<Subscription | null>(null);
   const scanTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const simTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const scanRunningRef = useRef(false);
+  const scanStartingRef = useRef(false);
+  const connectingDeviceIdRef = useRef<string | null>(null);
   const isReconnectingRef = useRef(false);
 
   // Limpiar al desmontar
@@ -122,28 +164,33 @@ export function useBleHeartRate(): BleHeartRateState {
     return () => {
       _disconnect();
       if (scanTimeoutRef.current) clearTimeout(scanTimeoutRef.current);
-      if (simTimerRef.current) clearInterval(simTimerRef.current);
       if (manager) {
-        try { manager.stopDeviceScan(); } catch {}
+        try {
+          manager.stopDeviceScan();
+        } catch (error) {
+          console.warn('[BLE] No se pudo detener el escaneo al desmontar:', error);
+        }
       }
     };
   }, [manager]);
 
   // ─── Desconectar ─────────────────────────────────────────────────────────
   const _disconnect = useCallback(async () => {
-    if (simTimerRef.current) {
-      clearInterval(simTimerRef.current);
-      simTimerRef.current = null;
-    }
+    lastConnectedDeviceRef.current = null;
+    disconnectSubscriptionRef.current?.remove();
+    disconnectSubscriptionRef.current = null;
     if (subscriptionRef.current) {
-      try { subscriptionRef.current.remove(); } catch {}
+      subscriptionRef.current.remove();
       subscriptionRef.current = null;
     }
-    if (connectedDeviceRef.current && manager) {
+    const connectedDevice = connectedDeviceRef.current;
+    connectedDeviceRef.current = null;
+    if (connectedDevice && manager) {
       try {
-        await manager.cancelDeviceConnection(connectedDeviceRef.current.id);
-      } catch { /* ignore */ }
-      connectedDeviceRef.current = null;
+        await manager.cancelDeviceConnection(connectedDevice.id);
+      } catch (error) {
+        console.warn('[BLE] Error al cerrar la conexión:', error);
+      }
     }
   }, [manager]);
 
@@ -163,11 +210,11 @@ export function useBleHeartRate(): BleHeartRateState {
     requestAndroidBlePermissions().then((granted) => {
       if (cancelled || granted) return;
       setStatus('error');
-      setErrorMessage('Se necesitan permisos de Bluetooth para buscar el pulsómetro. Actívalos en Ajustes.');
-    }).catch(() => {
+      setErrorMessage('Permiso Bluetooth denegado. Concede Bluetooth/Dispositivos cercanos en Ajustes.');
+    }).catch((error: unknown) => {
       if (!cancelled) {
         setStatus('error');
-        setErrorMessage('No se pudieron solicitar los permisos de Bluetooth.');
+        setErrorMessage(`No se pudieron solicitar los permisos Bluetooth: ${error instanceof Error ? error.message : String(error)}`);
       }
     });
 
@@ -179,55 +226,57 @@ export function useBleHeartRate(): BleHeartRateState {
   // ─── Conectar a un dispositivo ────────────────────────────────────────────
   const connect = useCallback(async (device: Device) => {
     if (!manager) {
-      // Modo simulación inteligente (Expo Go)
-      setStatus('connecting');
-      setErrorMessage(null);
-      setNearbyDevices([]);
-      setTimeout(() => {
-        setStatus('connected');
-        setDeviceName(device.name || 'COOSPO HW9 (Simulado)');
-        setBatteryLevel(94);
-        let currentBpm = 148;
-        setBpm(currentBpm);
-        simTimerRef.current = setInterval(() => {
-          const delta = Math.floor(Math.random() * 7) - 3;
-          currentBpm = Math.max(125, Math.min(188, currentBpm + delta));
-          setBpm(currentBpm);
-        }, 1200);
-      }, 700);
+      setStatus('error');
+      setErrorMessage(
+        `BLE nativo no disponible${bleManagerInitError ? `: ${bleManagerInitError}` : '. Usa una development build, no Expo Go.'}`
+      );
       return;
     }
+    if (connectingDeviceIdRef.current || connectedDeviceRef.current?.id === device.id) return;
 
-    // Detener escaneo si está activo
-    manager.stopDeviceScan();
+    scanRunningRef.current = false;
+    try {
+      manager.stopDeviceScan();
+    } catch (error) {
+      console.warn('[BLE] No se pudo detener el escaneo antes de conectar:', error);
+    }
     if (scanTimeoutRef.current) clearTimeout(scanTimeoutRef.current);
 
+    if (connectedDeviceRef.current) {
+      await _disconnect();
+    }
+
+    connectingDeviceIdRef.current = device.id;
     setStatus('connecting');
+    setBpm(null);
+    setBatteryLevel(null);
+    setDeviceName(null);
     setErrorMessage(null);
     setNearbyDevices([]);
 
+    let stage = 'conexión';
     try {
-      // Conectar
       const connectedDevice = await manager.connectToDevice(device.id, {
         requestMTU: 256,
       });
       connectedDeviceRef.current = connectedDevice;
 
-      // Descubrir servicios
+      stage = 'descubrimiento GATT';
       await connectedDevice.discoverAllServicesAndCharacteristics();
+      await verifyHeartRateGatt(connectedDevice);
 
       const name = connectedDevice.name || connectedDevice.localName || 'Pulsómetro BLE';
       setDeviceName(name);
-      setStatus('connected');
-      lastConnectedDeviceRef.current = connectedDevice; // Remember for auto-reconnect
+      lastConnectedDeviceRef.current = connectedDevice;
 
-      // Escuchar desconexiones — intentar reconectar automáticamente
-      manager.onDeviceDisconnected(connectedDevice.id, () => {
+      disconnectSubscriptionRef.current?.remove();
+      disconnectSubscriptionRef.current = manager.onDeviceDisconnected(connectedDevice.id, (error) => {
         console.log('[BLE] Dispositivo desconectado, intentando reconectar...');
+        disconnectSubscriptionRef.current = null;
+        subscriptionRef.current?.remove();
         connectedDeviceRef.current = null;
         subscriptionRef.current = null;
-        // Don't reset status to 'disconnected' yet — try to reconnect first
-        // Only mark disconnected if reconnect fails
+        if (error) console.warn('[BLE] Motivo de desconexión:', error.message);
         if (lastConnectedDeviceRef.current && !isReconnectingRef.current) {
           attemptReconnect();
         } else {
@@ -237,7 +286,6 @@ export function useBleHeartRate(): BleHeartRateState {
         }
       });
 
-      // Leer nivel de batería (si el dispositivo lo soporta)
       try {
         const battChar = await connectedDevice.readCharacteristicForService(
           BATTERY_SERVICE_UUID,
@@ -247,9 +295,11 @@ export function useBleHeartRate(): BleHeartRateState {
           const battBytes = Buffer.from(battChar.value, 'base64');
           setBatteryLevel(battBytes[0]);
         }
-      } catch { /* COOSPO HW9 puede no soportar Battery Service */ }
+      } catch (error) {
+        console.info('[BLE] El dispositivo no expone Battery Service:', error);
+      }
 
-      // Suscribir a Heart Rate Measurement notifications
+      stage = 'suscripción a 2A37';
       subscriptionRef.current = connectedDevice.monitorCharacteristicForService(
         HR_SERVICE_UUID,
         HR_MEASUREMENT_UUID,
@@ -257,26 +307,48 @@ export function useBleHeartRate(): BleHeartRateState {
           if (error) {
             console.warn('[BLE] Error en notificación HR:', error.message);
             setStatus('error');
-            setErrorMessage(`Error de lectura BLE: ${error.message}`);
+            setErrorMessage(`Error de suscripción/lectura BLE en 2A37: ${error.message}`);
             return;
           }
           if (characteristic?.value) {
             const heartRate = parseHeartRateMeasurement(characteristic.value);
+            if (heartRate === null) {
+              console.warn('[BLE] Notificación 2A37 inválida o incompleta.');
+              return;
+            }
             setBpm(heartRate);
           }
         }
       );
-    } catch (e: any) {
+      setStatus('connected');
+    } catch (error: unknown) {
+      subscriptionRef.current?.remove();
+      subscriptionRef.current = null;
+      disconnectSubscriptionRef.current?.remove();
+      disconnectSubscriptionRef.current = null;
+      const message = error instanceof Error ? error.message : String(error);
+      if (connectedDeviceRef.current?.id === device.id) {
+        connectedDeviceRef.current = null;
+        try {
+          await manager.cancelDeviceConnection(device.id);
+        } catch (disconnectError) {
+          console.warn('[BLE] Error al cerrar una conexión GATT incompleta:', disconnectError);
+        }
+      }
       setStatus('error');
-      setErrorMessage(`No se pudo conectar: ${e?.message || 'Error desconocido'}`);
-      connectedDeviceRef.current = null;
+      const honorHint = /180d|2a37|Heart Rate/i.test(message)
+        ? ' Si es una HONOR Band 7, confirma que Heart Rate Broadcast esté activado; la detección no garantiza que use el perfil estándar.'
+        : '';
+      setErrorMessage(`Error de ${stage}: ${message}.${honorHint}`);
+    } finally {
+      connectingDeviceIdRef.current = null;
     }
-  }, [manager]);
+  }, [_disconnect, manager]);
 
   // ─── Auto-reconectar ──────────────────────────────────────────────────────
   const attemptReconnect = useCallback(async () => {
     const device = lastConnectedDeviceRef.current;
-    if (!device || !manager || isReconnectingRef.current) return;
+    if (!device || !manager || isReconnectingRef.current || connectedDeviceRef.current?.id === device.id) return;
     isReconnectingRef.current = true;
     setStatus('connecting');
     console.log('[BLE] Intentando reconexión automática...');
@@ -290,6 +362,7 @@ export function useBleHeartRate(): BleHeartRateState {
           const reconnected = await manager.devices([device.id]).then(ds => ds[0]);
           if (reconnected) {
             await reconnected.discoverAllServicesAndCharacteristics();
+            await verifyHeartRateGatt(reconnected);
             connectedDeviceRef.current = reconnected;
             subscriptionRef.current = reconnected.monitorCharacteristicForService(
               HR_SERVICE_UUID,
@@ -300,10 +373,19 @@ export function useBleHeartRate(): BleHeartRateState {
                   return;
                 }
                 if (characteristic?.value) {
-                  setBpm(parseHeartRateMeasurement(characteristic.value));
+                  const heartRate = parseHeartRateMeasurement(characteristic.value);
+                  if (heartRate !== null) setBpm(heartRate);
                 }
               }
             );
+            disconnectSubscriptionRef.current?.remove();
+            disconnectSubscriptionRef.current = manager.onDeviceDisconnected(reconnected.id, () => {
+              disconnectSubscriptionRef.current = null;
+              subscriptionRef.current?.remove();
+              subscriptionRef.current = null;
+              connectedDeviceRef.current = null;
+              if (!isReconnectingRef.current) attemptReconnect();
+            });
             setStatus('connected');
             console.log('[BLE] Reconexión exitosa (dispositivo aún conectado)');
             isReconnectingRef.current = false;
@@ -315,6 +397,7 @@ export function useBleHeartRate(): BleHeartRateState {
         const reconnectedDevice = await manager.connectToDevice(device.id, { requestMTU: 256 });
         connectedDeviceRef.current = reconnectedDevice;
         await reconnectedDevice.discoverAllServicesAndCharacteristics();
+        await verifyHeartRateGatt(reconnectedDevice);
 
         subscriptionRef.current = reconnectedDevice.monitorCharacteristicForService(
           HR_SERVICE_UUID,
@@ -325,14 +408,18 @@ export function useBleHeartRate(): BleHeartRateState {
               return;
             }
             if (characteristic?.value) {
-              setBpm(parseHeartRateMeasurement(characteristic.value));
+              const heartRate = parseHeartRateMeasurement(characteristic.value);
+              if (heartRate !== null) setBpm(heartRate);
             }
           }
         );
 
-        manager.onDeviceDisconnected(reconnectedDevice.id, () => {
-          connectedDeviceRef.current = null;
+        disconnectSubscriptionRef.current?.remove();
+        disconnectSubscriptionRef.current = manager.onDeviceDisconnected(reconnectedDevice.id, () => {
+          disconnectSubscriptionRef.current = null;
+          subscriptionRef.current?.remove();
           subscriptionRef.current = null;
+          connectedDeviceRef.current = null;
           if (!isReconnectingRef.current) attemptReconnect();
         });
 
@@ -370,7 +457,8 @@ export function useBleHeartRate(): BleHeartRateState {
 
   // ─── Escanear ─────────────────────────────────────────────────────────────
   const startScan = useCallback(async () => {
-    // Desconectar si ya había conexión previa
+    if (scanRunningRef.current || scanStartingRef.current) return;
+    scanStartingRef.current = true;
     if (connectedDeviceRef.current) {
       await _disconnect();
     }
@@ -381,69 +469,96 @@ export function useBleHeartRate(): BleHeartRateState {
 
     if (!manager) {
       setStatus('error');
-      setErrorMessage('El Bluetooth real requiere una compilación nativa. Expo Go no puede buscar sensores BLE.');
-      return;
-    }
-
-    // Verificar que Bluetooth está encendido
-    const bleState = await manager.state();
-    if (bleState !== State.PoweredOn) {
-      setStatus('error');
-      setErrorMessage('Bluetooth está apagado. Actívalo en Ajustes del dispositivo.');
-      return;
-    }
-
-    // Permisos Android
-    const hasPermissions = await requestAndroidBlePermissions();
-    if (!hasPermissions) {
-      setStatus('error');
-      setErrorMessage('Permiso de Bluetooth denegado. Actívalo en Ajustes de la app.');
-      return;
-    }
-
-    const found = new Map<string, Device>();
-
-    const isPossibleHeartRateDevice = (device: Device) => {
-      const serviceUUIDs = Array.isArray(device.serviceUUIDs) ? device.serviceUUIDs.map((id) => id.toLowerCase()) : [];
-      const deviceName = (device.name || device.localName || '').toLowerCase();
-      return (
-        serviceUUIDs.includes(HR_SERVICE_UUID.toLowerCase()) ||
-        serviceUUIDs.some((id) => id.includes('180d') || id.includes('2a37')) ||
-        deviceName.length > 0
+      setErrorMessage(
+        `El Bluetooth real requiere una compilación nativa; Expo Go no admite react-native-ble-plx.${bleManagerInitError ? ` Detalle: ${bleManagerInitError}` : ''}`
       );
-    };
+      scanStartingRef.current = false;
+      return;
+    }
 
-    manager.startDeviceScan(null, { allowDuplicates: true }, (error, scannedDevice) => {
-      if (error) {
+    if (scanTimeoutRef.current) clearTimeout(scanTimeoutRef.current);
+    try {
+      let hasPermissions: boolean;
+      try {
+        hasPermissions = await requestAndroidBlePermissions();
+      } catch (permissionError: unknown) {
         setStatus('error');
-        setErrorMessage(`Error de escaneo: ${error.message}`);
-        manager.stopDeviceScan();
+        setErrorMessage(`Error de permisos Bluetooth: ${permissionError instanceof Error ? permissionError.message : String(permissionError)}`);
+        return;
+      }
+      if (!hasPermissions) {
+        setStatus('error');
+        setErrorMessage('Permiso Bluetooth denegado. Concede Bluetooth/Dispositivos cercanos en Ajustes.');
         return;
       }
 
-      if (!scannedDevice) return;
+      const bleState = await manager.state();
+      if (bleState !== State.PoweredOn) {
+        setStatus('error');
+        const stateMessage = bleState === State.Unauthorized
+          ? 'Bluetooth no está autorizado. Revisa los permisos de la app.'
+          : bleState === State.Unsupported
+            ? 'Este dispositivo no admite Bluetooth Low Energy.'
+            : bleState === State.Resetting
+              ? 'Bluetooth se está reiniciando; inténtalo de nuevo en unos segundos.'
+              : 'Bluetooth está apagado. Actívalo en Ajustes.';
+        setErrorMessage(stateMessage);
+        return;
+      }
 
-      if (isPossibleHeartRateDevice(scannedDevice) && !found.has(scannedDevice.id)) {
+      const found = new Map<string, Device>();
+      scanRunningRef.current = true;
+      manager.startDeviceScan(null, { allowDuplicates: true }, (error, scannedDevice) => {
+        if (error) {
+          scanRunningRef.current = false;
+          if (scanTimeoutRef.current) clearTimeout(scanTimeoutRef.current);
+          setStatus('error');
+          setErrorMessage(`Error de escaneo BLE (${error.errorCode}): ${error.message}`);
+          try {
+            manager.stopDeviceScan();
+          } catch (stopError) {
+            console.warn('[BLE] Error al detener un escaneo fallido:', stopError);
+          }
+          return;
+        }
+
+        if (!scannedDevice) return;
+        if (!found.has(scannedDevice.id)) {
+          console.info('[BLE] Dispositivo detectado:', {
+            id: scannedDevice.id,
+            name: scannedDevice.name,
+            localName: scannedDevice.localName,
+            rssi: scannedDevice.rssi,
+            serviceUUIDs: scannedDevice.serviceUUIDs,
+          });
+        }
         found.set(scannedDevice.id, scannedDevice);
         setNearbyDevices(Array.from(found.values()));
-      }
-    });
+      });
 
-    // Detener escaneo tras 15 segundos
-    scanTimeoutRef.current = setTimeout(() => {
-      manager.stopDeviceScan();
-      if (found.size === 0) {
+      scanTimeoutRef.current = setTimeout(() => {
+        scanRunningRef.current = false;
+        try {
+          manager.stopDeviceScan();
+        } catch (error) {
+          console.warn('[BLE] Error al detener el escaneo:', error);
+        }
         setStatus('error');
         setErrorMessage(
-          'No se encontró ningún pulsómetro BLE.\n' +
-          'Asegúrate de que el pulsómetro está encendido, anunciado y cerca del móvil.'
+          found.size === 0
+            ? 'No se detectaron anuncios BLE. Comprueba que la HONOR Band 7 esté encendida, cerca y con Heart Rate Broadcast activado.'
+            : null
         );
-      } else {
-        // Volver a idle si encontró dispositivos pero el usuario no ha elegido ninguno
-        setStatus('idle');
-      }
-    }, 15000);
-  }, [_disconnect]);
+        if (found.size > 0) setStatus('idle');
+      }, 15000);
+    } catch (error: unknown) {
+      scanRunningRef.current = false;
+      setStatus('error');
+      setErrorMessage(`Error al iniciar el escaneo BLE: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      scanStartingRef.current = false;
+    }
+  }, [_disconnect, manager]);
 
   return {
     bpm,

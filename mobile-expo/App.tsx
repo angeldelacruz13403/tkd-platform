@@ -1,49 +1,77 @@
+import { shareTrainingPdf } from './training-pdf';
+import AppUpdates, { hasActiveTraining, useUpdateTrainingBlock } from './AppUpdates';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   StyleSheet,
   Text,
   View,
-  SafeAreaView,
   ScrollView,
   TouchableOpacity,
   TextInput,
   Modal,
   ActivityIndicator,
-  Dimensions,
   Animated,
   FlatList,
-  StatusBar as RNStatusBar,
   AppState,
   NativeModules,
   Platform,
+  KeyboardAvoidingView,
+  Image,
+  Alert,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { useKeepAwake } from 'expo-keep-awake';
 import { Ionicons, MaterialCommunityIcons, FontAwesome5 } from '@expo/vector-icons';
 import * as Location from 'expo-location';
 import {
   getApiUrl,
   setApiUrl,
+  DEFAULT_API_URL,
+  fetchApi,
   requestAICoachAdvice,
   syncTrainingToCloud,
   streamLiveTelemetryToCloud,
   loginToApi,
+  registerAthleteInApi,
+  refreshApiSession,
+  fetchOwnAthleteProfile,
   setApiToken,
   fetchAthletesFromApi,
   fetchTrainingHistoryFromApi,
   fetchPublishedAIPlans,
   fetchAssignedCorrectiveWork,
   updateAthleteCorrectiveWork,
+  updateTrainingInApi,
+  deleteTrainingInApi,
 } from './api';
-import { useBleHeartRate } from './ble';
+import ProfileCompletionModal from './ProfileCompletionModal';
+import MoreFunctions from './MoreFunctions';
+import CloseButton from './CloseButton';
+import { advertisesHeartRateService, useBleHeartRate } from './ble';
+import {
+  clearHealthSession,
+  unregisterHealthBackgroundSync,
+} from './healthSync';
 import TrainerApp from './TrainerApp';
 import AdminApp from './AdminApp';
 import RealtimePpmChart from './RealtimePpmChart';
 import UpcomingTrainings, { LiveBlockTelemetry } from './UpcomingTrainings';
 import ClubHub from './ClubHub';
-import TabataTimer from './TabataTimer';
+import GamificationProgram from './GamificationProgram';
+import ReadinessScreen from './ReadinessScreen';
+import DrillLibrary from './DrillLibrary';
+import TabataTimer, { type TabataExerciseSelection } from './TabataTimer';
+import type { AdvancedTabataConfig } from './advanced-tabata';
+import WorkoutSessionScreen from './WorkoutSessionScreen';
+import OnboardingModal from './OnboardingModal';
+import TrainingHeartRateDetail from './TrainingHeartRateDetail';
+import type { HeartRateSample } from './training-heart-rate';
+import { attemptLabel, sourceBlockIndex, type TrainingBlockMetric } from './training-execution';
+import type { Workout } from './UpcomingTrainings';
+import type { AITrainingPlanRecord, ScheduledTraining, ScheduledTrainingBlock } from './ai-workout';
+import { summarizeTrainingActivity } from './training-activity';
 
-const { width } = Dimensions.get('window');
 // appMode se determina automáticamente tras el login según el rol del usuario
 
 // ─── Foreground Service helper (Android) ──────────────────────────────────────
@@ -62,7 +90,7 @@ async function stopForegroundService() {
 }
 
 // Data Types
-type ActiveTab = 'telemetry' | 'training' | 'tabata' | 'history' | 'ai' | 'profile' | 'club';
+type ActiveTab = 'telemetry' | 'training' | 'tabata' | 'history' | 'ai' | 'profile' | 'club' | 'readiness' | 'family';
 type TrainingMode = 'physical' | 'technical' | 'tactical' | 'round-races' | 'combat';
 type RacePhase = 'idle' | 'round' | 'rest' | 'long-rest' | 'ready';
 
@@ -87,6 +115,7 @@ interface AthleteBio {
   weight: number;
   height: number;
   maxBpm: number;
+  maxBpmSource: 'personal' | 'estimated' | 'unavailable';
   restBpm: number;
   vo2max: number;
   readiness: number;
@@ -97,12 +126,23 @@ interface AthleteBio {
 interface TrainingHistoryEntry {
   id: string;
   athleteId: string;
+  athleteName?: string;
   title: string;
   date: string;
   durationMinutes: number;
   avgHeartRateBpm: number;
   maxHeartRateBpm: number;
   trimpScore: number;
+  rpeScore?: number;
+  bpmSeries?: HeartRateSample[];
+  heartRateZones?: {
+    zone1RecoveryMin: number;
+    zone2AerobicMin: number;
+    zone3TempoMin: number;
+    zone4ThresholdMin: number;
+    zone5AnaerobicMin: number;
+  };
+  blockMetrics?: TrainingBlockMetric[];
   type: string;
   status: string;
 }
@@ -116,7 +156,8 @@ const DEFAULT_ATHLETE: AthleteBio = {
   belt: 'Sin grado',
   weight: 0,
   height: 0,
-  maxBpm: 200,
+  maxBpm: 0,
+  maxBpmSource: 'unavailable',
   restBpm: 0,
   vo2max: 0,
   readiness: 0,
@@ -129,18 +170,38 @@ export default function App() {
 
   // 'athlete' | 'coach' | 'admin' — se asigna automáticamente tras el login
   const [appMode, setAppMode] = useState<'athlete' | 'coach' | 'admin'>('athlete');
-  const [currentTab, setCurrentTab] = useState<ActiveTab>('telemetry');
+  const [currentTab, setCurrentTab] = useState<ActiveTab>('training');
+  const [moreVisible, setMoreVisible] = useState(false);
+  const [moreRefreshing, setMoreRefreshing] = useState(false);
+  const [moreError, setMoreError] = useState('');
+  const moreRefreshInFlight = useRef(false);
+  const [clubAccess, setClubAccess] = useState(false);
+  const [clubAccessError, setClubAccessError] = useState('');
+  const [profileRefresh, setProfileRefresh] = useState(0);
+  const [dailyReadiness, setDailyReadiness] = useState<{ score: number; estimated: boolean } | null>(null);
+  const [readinessError, setReadinessError] = useState('');
   const [currentAthlete, setCurrentAthlete] = useState<AthleteBio>(DEFAULT_ATHLETE);
   const [authenticatedUser, setAuthenticatedUser] = useState<any>(null);
   const [trainingHistory, setTrainingHistory] = useState<TrainingHistoryEntry[]>([]);
   const [trainingHistoryLoading, setTrainingHistoryLoading] = useState(false);
   const [trainingHistoryError, setTrainingHistoryError] = useState('');
   const [trainingHistoryRefresh, setTrainingHistoryRefresh] = useState(0);
+  const [expandedTrainingId, setExpandedTrainingId] = useState<string | null>(null);
+  const [heartRateDetail, setHeartRateDetail] = useState<TrainingHistoryEntry | null>(null);
+  const trainingActivity = summarizeTrainingActivity(trainingHistory);
   const [aiPlans, setAiPlans] = useState<any[]>([]);
+  const [scheduledTrainings, setScheduledTrainings] = useState<ScheduledTraining[]>([]);
+  const [scheduledTabataLoading, setScheduledTabataLoading] = useState(false);
+  const [scheduledTabataError, setScheduledTabataError] = useState('');
+  const [tabataInitialSelection, setTabataInitialSelection] = useState<TabataExerciseSelection | null>(null);
   const [correctiveWorks, setCorrectiveWorks] = useState<any[]>([]);
   const [aiTrainingLoading, setAiTrainingLoading] = useState(false);
   const [aiTrainingError, setAiTrainingError] = useState('');
   const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [registerMode, setRegisterMode] = useState(false);
+  const [registerName, setRegisterName] = useState('');
+  const [registerBirth, setRegisterBirth] = useState('');
+  const [profileModalVisible, setProfileModalVisible] = useState(false);
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -153,7 +214,8 @@ export default function App() {
     belt: athlete.beltRank || athlete.belt || 'Sin grado',
     weight: Number(athlete.weightKg || 0),
     height: Number(athlete.heightCm || 0),
-    maxBpm: Number(athlete.maxHeartRateBpm || athlete.maxBpm || 200),
+    maxBpm: Number(athlete.maxHeartRateBpm || athlete.maxBpm || 0),
+    maxBpmSource: athlete.maxHeartRateSource || (athlete.maxHeartRateBpm > 0 ? 'personal' : 'unavailable'),
     restBpm: Number(athlete.restingHeartRateBpm || athlete.restBpm || 0),
     vo2max: Number(athlete.vo2MaxEstimate || athlete.vo2max || 0),
     readiness: Number(athlete.readinessScore || athlete.readiness || 0),
@@ -162,7 +224,7 @@ export default function App() {
       wins: Number(athlete.stats?.matchesWon ?? athlete.record?.wins ?? 0),
       losses: Number(
         (athlete.stats?.matchesPlayed ?? athlete.record?.losses ?? 0) -
-          (athlete.stats?.matchesWon ?? athlete.record?.wins ?? 0)
+        (athlete.stats?.matchesWon ?? athlete.record?.wins ?? 0)
       ),
     },
   });
@@ -175,22 +237,8 @@ export default function App() {
         return;
       }
 
-      const selected = athletes.find((athlete: any) => {
-        const values = [
-          athlete.fullName,
-          athlete.name,
-          athlete.userId,
-          athlete.id,
-          athlete.email,
-        ]
-          .filter(Boolean)
-          .map((value) => String(value).toLowerCase());
-
-        if (!nameHint) return true;
-        return values.some((value) => value.includes(String(nameHint).toLowerCase()));
-      }) || athletes[0];
-
-      setCurrentAthlete(mapApiAthleteToBio(selected));
+      const selected = athletes.find((athlete: any) => athlete.userId === nameHint);
+      setCurrentAthlete(selected ? mapApiAthleteToBio(selected) : DEFAULT_ATHLETE);
     } catch {
       setCurrentAthlete(DEFAULT_ATHLETE);
     }
@@ -209,28 +257,7 @@ export default function App() {
 
     try {
       const result = await loginToApi(normalizedIdentifier, loginPassword.trim());
-      setApiToken(result.token);
-      const user = result.user;
-      setAuthenticatedUser({ ...user, profile: result.profile });
-      const userRole = user?.role;
-      if (userRole === 'ADMIN') {
-        setAppMode('admin');
-      } else if (userRole === 'COACH' || userRole === 'CLUB') {
-        setAppMode('coach');
-      } else {
-        setAppMode('athlete');
-        if (result.profile?.athleteId) {
-          setCurrentAthlete((prev) => ({
-            ...prev,
-            id: result.profile.athleteId,
-            name: result.profile.athleteName || user?.name || prev.name,
-            maxBpm: Number(result.profile.maxHeartRateBpm) || prev.maxBpm,
-            restBpm: Number(result.profile.restingHeartRateBpm) || prev.restBpm,
-            club: result.profile.clubId || prev.club,
-          }));
-        }
-        await loadAthleteProfile(user?.name || normalizedIdentifier);
-      }
+      await startSession(result, normalizedIdentifier);
     } catch (error: any) {
       setLoginError(error?.message || 'No se pudo iniciar sesión con la API.');
       setAuthenticatedUser(null);
@@ -239,8 +266,132 @@ export default function App() {
     }
   };
 
+  const handleRegisterAthlete = async () => {
+    const username = loginIdentifier.trim().toLowerCase();
+    const birth = registerBirth.trim();
+    if (!registerName.trim() || !username || !loginPassword || !birth) {
+      setLoginError('Nombres y apellidos, usuario, fecha de nacimiento y contraseña son obligatorios.');
+      return;
+    }
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+      setLoginError('El usuario debe tener entre 3 y 32 caracteres: letras, números, punto, guion o guion bajo.');
+      return;
+    }
+    if (loginPassword.length < 8) {
+      setLoginError('La contraseña debe tener al menos 8 caracteres.');
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(birth)) {
+      setLoginError('La fecha de nacimiento debe tener el formato AAAA-MM-DD, por ejemplo 2000-05-20.');
+      return;
+    }
+    setIsLoggingIn(true);
+    setLoginError('');
+    try {
+      const result = await registerAthleteInApi({
+        fullName: registerName.trim(),
+        username,
+        password: loginPassword,
+        dateOfBirth: birth,
+      });
+      await startSession(result, username);
+      setRegisterMode(false);
+    } catch (error: any) {
+      setLoginError(error?.message || 'No se pudo crear la cuenta.');
+      setAuthenticatedUser(null);
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const startSession = async (result: Awaited<ReturnType<typeof loginToApi>>, fallbackName: string) => {
+    {
+      if (!['ATHLETE', 'COACH', 'CLUB', 'ADMIN'].includes(result.user?.role || '')) throw new Error('Esta cuenta no tiene acceso a los módulos internos de la app.');
+      setTrainingHistory([]); setScheduledTrainings([]); setAiPlans([]); setCorrectiveWorks([]);
+      setHeartRateDetail(null); setCurrentAthlete(DEFAULT_ATHLETE); setClubAccess(false);
+      setCurrentTab('training'); setMoreVisible(false);
+      setApiToken(result.token);
+      const user = result.user;
+      setAuthenticatedUser({ ...user, profile: result.profile });
+      const userRole = user?.role;
+      if (userRole === 'ADMIN') {
+        setAppMode('admin');
+      } else if (userRole === 'CLUB') {
+        setAppMode('coach');
+      } else {
+        setAppMode('athlete');
+        if (result.profile?.athleteId) {
+          setCurrentAthlete((prev) => ({
+            ...prev,
+            id: result.profile.athleteId,
+            name: result.profile.athleteName || user?.name || prev.name,
+            maxBpm: Number(result.profile.maxHeartRateBpm) || 0,
+            maxBpmSource: Number(result.profile.maxHeartRateBpm) > 0 ? 'personal' : 'unavailable',
+            restBpm: Number(result.profile.restingHeartRateBpm) || 0,
+            club: result.profile.clubId || prev.club,
+          }));
+        }
+        await loadAthleteProfile(user?.id);
+        if (result.profile?.athleteId && userRole === 'ATHLETE') {
+          fetchOwnAthleteProfile()
+            .then((own) => { if (!own.profileCompleted) setProfileModalVisible(true); })
+            .catch(() => {});
+        }
+      }
+    }
+  };
+
+  const openMoreFunctions = async () => {
+    setMoreVisible(true);
+    if (moreRefreshInFlight.current) return;
+    moreRefreshInFlight.current = true;
+    setMoreRefreshing(true);
+    setMoreError('');
+    const userId = authenticatedUser?.id || '';
+    try {
+      const session = await refreshApiSession(userId);
+      setAuthenticatedUser((current: any) => current?.id === userId ? { ...session.user, profile: session.profile } : current);
+      setClubAccessError('');
+    } catch (error: unknown) {
+      setMoreError(`No se pudieron actualizar los permisos: ${error instanceof Error ? error.message : 'Inténtalo de nuevo.'}`);
+    } finally {
+      moreRefreshInFlight.current = false;
+      setMoreRefreshing(false);
+    }
+  };
+
   useEffect(() => {
-    if (currentTab !== 'history' || !authenticatedUser || currentAthlete.id === 'unassigned') return;
+    setClubAccess(false); setClubAccessError('');
+    if (authenticatedUser?.role !== 'ATHLETE' || !authenticatedUser.profile?.athleteId) return;
+    let active = true;
+    fetchOwnAthleteProfile().then((own) => {
+      if (!active) return;
+      setClubAccess(own.clubAccess === true);
+      setCurrentAthlete((previous) => ({ ...previous, id: own.id, club: own.clubId ? previous.club : own.declaredClubName || 'Sin club', category: own.category || previous.category, belt: own.beltRank || previous.belt, weight: own.weightKg, height: own.heightCm }));
+    }).catch((cause: unknown) => { if (active) setClubAccessError(cause instanceof Error ? cause.message : 'No se pudo verificar el club.'); });
+    return () => { active = false; };
+  }, [authenticatedUser?.id, profileRefresh]);
+
+  useEffect(() => {
+    if (currentTab !== 'profile' || !authenticatedUser || currentAthlete.id === 'unassigned') return;
+    let active = true;
+    setDailyReadiness(null);
+    setReadinessError('');
+    fetchApi(`athlete/daily-status?athleteId=${encodeURIComponent(currentAthlete.id)}`)
+      .then((result) => {
+        if (!active) return;
+        const scores = result.data?.scores;
+        if (typeof scores?.readinessScore === 'number' && Number.isFinite(scores.readinessScore)) {
+          setDailyReadiness({ score: scores.readinessScore, estimated: Boolean(scores.inputsEstimated) });
+        }
+      })
+      .catch((error: unknown) => { if (active) setReadinessError(error instanceof Error ? error.message : 'No se pudo cargar el readiness.'); });
+    return () => { active = false; };
+  }, [currentTab, authenticatedUser, currentAthlete.id]);
+
+  useEffect(() => {
+    const isStaffUser = ['ADMIN', 'COACH', 'CLUB'].includes(authenticatedUser?.role || '');
+    if ((currentTab !== 'history' && currentTab !== 'ai') || !authenticatedUser || (!isStaffUser && currentAthlete.id === 'unassigned')) return;
     let active = true;
     setTrainingHistoryLoading(true);
     setTrainingHistoryError('');
@@ -248,7 +399,7 @@ export default function App() {
       .then((records) => {
         if (active) {
           setTrainingHistory(records.filter((record: TrainingHistoryEntry) =>
-            record.athleteId === currentAthlete.id && record.status === 'COMPLETED'
+            record.status === 'COMPLETED' && (isStaffUser || record.athleteId === currentAthlete.id)
           ));
         }
       })
@@ -260,7 +411,7 @@ export default function App() {
   }, [currentTab, authenticatedUser, currentAthlete.id, trainingHistoryRefresh]);
 
   useEffect(() => {
-    if (currentTab !== 'ai' || !authenticatedUser || currentAthlete.id === 'unassigned') return;
+    if ((currentTab !== 'ai' && currentTab !== 'tabata') || !authenticatedUser || currentAthlete.id === 'unassigned') return;
     let active = true;
     setAiTrainingLoading(true);
     setAiTrainingError('');
@@ -281,6 +432,63 @@ export default function App() {
     return () => { active = false; };
   }, [currentTab, authenticatedUser, currentAthlete.id]);
 
+  useEffect(() => {
+    if (currentTab !== 'tabata' || !authenticatedUser || currentAthlete.id === 'unassigned') return;
+    let active = true;
+    setScheduledTabataLoading(true);
+    setScheduledTabataError('');
+    fetchTrainingHistoryFromApi()
+      .then((records) => {
+        if (!active) return;
+        const upcoming = records
+          .filter((record) =>
+            (record.status === 'SCHEDULED' || record.status === 'IN_PROGRESS') &&
+            (appMode !== 'athlete' || record.athleteId === currentAthlete.id)
+          )
+          .sort((first, second) => Date.parse(first.date) - Date.parse(second.date));
+        setScheduledTrainings(upcoming);
+      })
+      .catch((error: unknown) => {
+        if (active) setScheduledTabataError(error instanceof Error ? error.message : 'No se pudieron cargar los entrenamientos programados.');
+      })
+      .finally(() => {
+        if (active) setScheduledTabataLoading(false);
+      });
+    return () => { active = false; };
+  }, [currentTab, authenticatedUser, currentAthlete.id, appMode, trainingHistoryRefresh]);
+
+  const saveScheduledTrainingBlocks = async (
+    training: ScheduledTraining,
+    blocks: ScheduledTrainingBlock[],
+  ) => {
+    if (training.status !== 'SCHEDULED') throw new Error('Solo se pueden editar entrenamientos programados pendientes.');
+    const result = await updateTrainingInApi({ id: training.id, blocks });
+    setScheduledTrainings((current) => current.map((item) => item.id === training.id ? result.data : item));
+  };
+
+  const deleteScheduledTraining = async (training: ScheduledTraining) => {
+    await deleteTrainingInApi(training.id);
+    setScheduledTrainings((current) => current.filter((item) => item.id !== training.id));
+  };
+
+  const confirmDeleteCompletedTraining = (session: { id: string; title?: string }) => {
+    Alert.alert('Eliminar entrenamiento', `¿Eliminar «${session.title || 'Entrenamiento'}» del historial? Esta acción no se puede deshacer.`, [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: 'Eliminar',
+        style: 'destructive',
+        onPress: async () => {
+          try {
+            await deleteTrainingInApi(session.id);
+            setTrainingHistory((current) => current.filter((item) => item.id !== session.id));
+          } catch (error) {
+            Alert.alert('No se pudo eliminar', error instanceof Error ? error.message : 'Error de conexión.');
+          }
+        },
+      },
+    ]);
+  };
+
   const updateCorrectiveWorkStatus = async (workId: string, status: 'IN_PROGRESS' | 'COMPLETED') => {
     try {
       await updateAthleteCorrectiveWork({ athleteId: currentAthlete.id, workId, status });
@@ -298,6 +506,7 @@ export default function App() {
   // ─── Telemetry State ──────────────────────────────────────────────────────
   const [isTelemetryRunning, setIsTelemetryRunning] = useState(false);
   const [trainingMode, setTrainingMode] = useState<TrainingMode>('physical');
+  const [advancedTabataRequest, setAdvancedTabataRequest] = useState<{ config: AdvancedTabataConfig; requestId: number; onComplete?: () => void } | null>(null);
   const [isTrainingRunning, setIsTrainingRunning] = useState(false);
   const [trainingElapsed, setTrainingElapsed] = useState(0);
   const trainingStartedAtRef = useRef<number | null>(null);   // timestamp when training started
@@ -328,7 +537,7 @@ export default function App() {
     'Esperando datos reales de una sesión para generar una recomendación.'
   );
 
-  // Vercel API Config Modal State
+  // API Config Modal State
   const [apiUrlModalVisible, setApiUrlModalVisible] = useState(false);
   const [inputApiUrl, setInputApiUrl] = useState(getApiUrl());
 
@@ -357,12 +566,31 @@ export default function App() {
 
   const [isTransmittingLive, setIsTransmittingLive] = useState(false);
   const [scheduledWorkoutRunning, setScheduledWorkoutRunning] = useState(false);
+  const [scheduledWorkout, setScheduledWorkout] = useState<Workout | null>(null);
+  const [scheduledWorkoutElapsed, setScheduledWorkoutElapsed] = useState(0);
+  const [scheduledWorkoutBlockIndex, setScheduledWorkoutBlockIndex] = useState(0);
+  const [scheduledWorkoutBlockCompleted, setScheduledWorkoutBlockCompleted] = useState(false);
+  const [finishScheduledBlockRequest, setFinishScheduledBlockRequest] = useState(0);
+  const [addExtraBlockRequest, setAddExtraBlockRequest] = useState(0);
+  const [startManualWorkoutRequest, setStartManualWorkoutRequest] = useState<{ requestId: number; title: string; type: string; durationMinutes: number } | null>(null);
+  const [scheduledExtraBlocks, setScheduledExtraBlocks] = useState<Array<{ id: string; title: string; durationMinutes: number; instructions?: string }>>([]);
+  const [finishScheduledWorkoutRequest, setFinishScheduledWorkoutRequest] = useState<{ requestId: number; extraBlockNames?: Record<string, string> }>({ requestId: 0 });
+  const [scheduledWorkoutFinishing, setScheduledWorkoutFinishing] = useState(false);
+  const [selectScheduledBlockRequest, setSelectScheduledBlockRequest] = useState<{ index: number; requestId: number } | null>(null);
+  const [scheduledAwaitingBlock, setScheduledAwaitingBlock] = useState(false);
+  const [scheduledAttemptId, setScheduledAttemptId] = useState<string>();
+  const [scheduledTimer, setScheduledTimer] = useState<import('./synchronized-tabata').SynchronizedTabata>();
+  const [workoutScreenVisible, setWorkoutScreenVisible] = useState(false);
+  useUpdateTrainingBlock(isTrainingRunning || scheduledWorkoutRunning);
   const scheduledBlockTelemetryRef = useRef<LiveBlockTelemetry | null>(null);
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
   const [syncFeedbackMessage, setSyncFeedbackMessage] = useState<string>('');
   const [liveTelemetryError, setLiveTelemetryError] = useState<string>('');
   const liveTelemetrySnapshotRef = useRef<any>(null);
   const telemetryRequestInFlightRef = useRef(false);
+  const lastProgressSentAtRef = useRef(0);
+  const lastProgressAttemptIdRef = useRef('');
+  const transmitLatestSampleRef = useRef<() => Promise<void>>(async () => {});
 
   liveTelemetrySnapshotRef.current = {
     athleteId: currentAthlete.id && currentAthlete.id !== 'unassigned'
@@ -374,14 +602,14 @@ export default function App() {
     isConnected,
     isTrainingRunning: isTrainingRunning || scheduledWorkoutRunning,
     currentBpm,
-    maxBpm: currentAthlete.maxBpm || 200,
+    maxBpm: currentAthlete.maxBpm,
     trimpScore,
     sessionDurationSec: scheduledBlockTelemetryRef.current
-      ? scheduledBlockTelemetryRef.current.blocks.reduce((total, block) => total + block.elapsedSeconds, 0)
+      ? scheduledBlockTelemetryRef.current.elapsedSeconds
       : isTrainingRunning ? trainingElapsed : sessionDuration,
     trainingMode: scheduledBlockTelemetryRef.current?.trainingMode || trainingMode,
     batteryLevel: ble.batteryLevel,
-    blockTelemetry: scheduledBlockTelemetryRef.current || undefined,
+    blockTelemetry: scheduledBlockTelemetryRef.current,
   };
 
   // Sesión timer — solo corre cuando BLE conectado (timestamp-based para segundo plano)
@@ -415,24 +643,26 @@ export default function App() {
         setIsTransmittingLive(false);
         return;
       }
-      if (!sample.athleteId || sample.currentBpm <= 0) {
+      if (!sample.athleteId || (sample.currentBpm <= 0 && !sample.blockTelemetry)) {
         setIsTransmittingLive(false);
         return;
       }
 
-      const percentage = Math.round((sample.currentBpm / sample.maxBpm) * 100);
-      const liveZone = percentage < 60 ? { zone: 'Z1', name: 'Recuperación', color: '#38bdf8' }
+      const percentage = sample.maxBpm > 0 ? Math.round((sample.currentBpm / sample.maxBpm) * 100) : 0;
+      const liveZone = sample.maxBpm <= 0 ? { zone: 'Z0', name: 'Sin FC máxima', color: '#64748b' }
+        : percentage < 60 ? { zone: 'Z1', name: 'Recuperación', color: '#38bdf8' }
         : percentage < 70 ? { zone: 'Z2', name: 'Aeróbico Ligero', color: '#34d399' }
-        : percentage < 80 ? { zone: 'Z3', name: 'Tempo / Resistencia', color: '#fbbf24' }
-        : percentage < 90 ? { zone: 'Z4', name: 'Umbral Anaeróbico', color: '#fb923c' }
-        : { zone: 'Z5', name: 'Anaeróbico Láctico', color: '#f43f5e' };
+          : percentage < 80 ? { zone: 'Z3', name: 'Tempo / Resistencia', color: '#fbbf24' }
+            : percentage < 90 ? { zone: 'Z4', name: 'Umbral Anaeróbico', color: '#fb923c' }
+              : { zone: 'Z5', name: 'Anaeróbico Láctico', color: '#f43f5e' };
 
+      const sendProgress = sample.blockTelemetry && (sample.blockTelemetry.currentBlock.id !== lastProgressAttemptIdRef.current || Date.now() - lastProgressSentAtRef.current >= 5000);
       telemetryRequestInFlightRef.current = true;
       try {
         const result = await streamLiveTelemetryToCloud({
           athleteId: sample.athleteId,
           athleteName: sample.athleteName,
-          currentBpm: sample.currentBpm,
+          currentBpm: sample.isConnected ? sample.currentBpm : 0,
           maxHeartRateBpm: sample.maxBpm,
           zone: liveZone.zone,
           zoneName: liveZone.name,
@@ -442,9 +672,13 @@ export default function App() {
           trainingMode: sample.trainingMode,
           isTrainingRunning: sample.isTrainingRunning,
           batteryLevel: sample.batteryLevel,
-          blockTelemetry: sample.blockTelemetry,
+          ...(sendProgress ? { blockTelemetry: sample.blockTelemetry, expectedAttemptId: sample.blockTelemetry.currentBlock.id } : {}),
         });
         if (!active) return;
+        if (result.ok && sendProgress) {
+          lastProgressSentAtRef.current = Date.now();
+          lastProgressAttemptIdRef.current = sample.blockTelemetry.currentBlock.id;
+        }
         setIsTransmittingLive(result.ok);
         if (result.ok) {
           setLastCloudSyncAt(new Date().toLocaleTimeString());
@@ -457,13 +691,16 @@ export default function App() {
       }
     };
 
+    transmitLatestSampleRef.current = transmitLatestSample;
     void transmitLatestSample();
-    const interval = setInterval(() => { void transmitLatestSample(); }, 2500);
+    const interval = setInterval(() => { void transmitLatestSample(); }, 1000);
     return () => {
       active = false;
       clearInterval(interval);
     };
   }, []);
+
+  useEffect(() => { void transmitLatestSampleRef.current(); }, [currentBpm, isConnected]);
 
   const handleSyncSessionNow = async () => {
     const targetAthleteId = (currentAthlete.id && currentAthlete.id !== 'unassigned')
@@ -543,6 +780,13 @@ export default function App() {
   }, [isTrainingRunning, isConnected]);
 
   useEffect(() => {
+    // Retira la tarea y las credenciales de sincronización de versiones anteriores.
+    void Promise.all([clearHealthSession(), unregisterHealthBackgroundSync()]).catch((error) => {
+      console.warn('No se pudo desactivar la sincronización automática de salud:', error);
+    });
+  }, []);
+
+  useEffect(() => {
     if (trainingMode !== 'round-races' || racePhase === 'idle' || racePhase === 'ready') return;
     const interval = setInterval(() => {
       if (currentBpm > 0) raceBpmSamplesRef.current.push(currentBpm);
@@ -568,7 +812,7 @@ export default function App() {
           setRaceRecoveryDropBpm(Math.max(0, raceRecoveryStartBpm - currentBpm));
           setRaceRecoveryAssessment(
             currentBpm <= raceRecoveryStartBpm - 30 ? 'Buena recuperación' :
-            currentBpm <= raceRecoveryStartBpm - 20 ? 'Recuperación mejorable' : 'Recuperación baja'
+              currentBpm <= raceRecoveryStartBpm - 20 ? 'Recuperación mejorable' : 'Recuperación baja'
           );
           setRaceRecoveryPlan(
             currentBpm <= raceRecoveryStartBpm - 30
@@ -613,6 +857,7 @@ export default function App() {
   const finishRaceBlock = async () => {
     if (racePhase !== 'ready') return;
     setIsTrainingRunning(false);
+    setWorkoutScreenVisible(false);
     trainingStartedAtRef.current = null;
     await stopForegroundService();
     stopRaceLocation();
@@ -634,10 +879,10 @@ export default function App() {
     }
   };
 
-  const startTraining = async () => {
+  const startTraining = async (mode: TrainingMode = trainingMode) => {
     setTrainingError('');
     generalBpmSamplesRef.current = [];
-    if (trainingMode === 'round-races') {
+    if (mode === 'round-races') {
       if (!isConnected) {
         setTrainingError('Conecta el pulsómetro BLE antes de iniciar la carrera por asaltos.');
         return;
@@ -656,12 +901,25 @@ export default function App() {
       setTrainingElapsed(0);
       trainingStartedAtRef.current = Date.now();
       setIsTrainingRunning(true);
+      setWorkoutScreenVisible(true);
+      await startForegroundService();
+      return;
+    }
+    if (currentAthlete.id && currentAthlete.id !== 'unassigned') {
+      const modeTitle = TRAINING_MODES.find((item) => item.key === mode)?.label || 'Entrenamiento';
+      setStartManualWorkoutRequest((previous) => ({
+        requestId: (previous?.requestId || 0) + 1,
+        title: modeTitle,
+        type: mode === 'combat' ? 'SPARRING_TACTICAL' : 'INTERVALS_HIGH_LOAD',
+        durationMinutes: 30,
+      }));
       await startForegroundService();
       return;
     }
     setTrainingElapsed(0);
     trainingStartedAtRef.current = Date.now();
     setIsTrainingRunning(true);
+    setWorkoutScreenVisible(true);
     await startForegroundService();
   };
 
@@ -674,6 +932,7 @@ export default function App() {
     }
     if (isTrainingRunning) {
       setIsTrainingRunning(false);
+      setWorkoutScreenVisible(false);
       trainingStartedAtRef.current = null;
       await stopForegroundService();
       if (trainingElapsed > 0 && isConnected && currentAthlete.id !== 'unassigned') {
@@ -700,36 +959,75 @@ export default function App() {
     await startTraining();
   };
 
+  const handleLogout = () => {
+    if (isTrainingRunning || scheduledWorkoutRunning || hasActiveTraining()) {
+      Alert.alert('Entrenamiento en curso', 'Finaliza y guarda el entrenamiento antes de cerrar sesión. Tu sesión seguirá abierta.');
+      return;
+    }
+    setApiToken('');
+    setAuthenticatedUser(null);
+    setAppMode('athlete');
+    setMoreVisible(false);
+    setProfileModalVisible(false);
+    setBleScanModalVisible(false);
+    setApiUrlModalVisible(false);
+  };
+
   if (!authenticatedUser) {
     if (appMode === 'admin') {
       return (
         <AdminApp
           user={authenticatedUser || { id: '' }}
-          onLogout={() => { setAuthenticatedUser(null); setAppMode('athlete'); setApiToken(''); }}
+          onLogout={handleLogout}
         />
       );
     }
     if (appMode === 'coach') {
       return (
         <TrainerApp
-          onSwitchToTelemetry={() => setAppMode('athlete')}
-          onLogout={() => {
-            setAuthenticatedUser(null);
-            setAppMode('athlete');
-            setApiToken('');
-          }}
+          onSwitchToAthlete={() => setAppMode('athlete')}
+          onLogout={handleLogout}
         />
       );
     }
 
     return (
-      <SafeAreaView style={[styles.safeArea, { backgroundColor: '#06090f', justifyContent: 'center' }]}> 
+      <SafeAreaView style={[styles.safeArea, { backgroundColor: '#06090f' }]}>
         <StatusBar style="light" />
-        <View style={{ paddingHorizontal: 24, width: '100%' }}>
+        <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 16 }}>
+        <View style={{ width: '100%', maxWidth: 520, alignSelf: 'center' }}>
           <View style={styles.card}>
-            <Text style={[styles.cardHeaderTitle, { textAlign: 'center', fontSize: 16, marginBottom: 8 }]}>TKD GLOBAL HUB</Text>
-            <Text style={[styles.cardDescription, { textAlign: 'center', marginBottom: 16 }]}>Debes iniciar sesión para acceder a la app.</Text>
-            <Text style={styles.detailLabel}>Usuario</Text>
+            <Image
+              source={require('./assets/icon.png')}
+              style={{ width: 64, height: 64, borderRadius: 16, alignSelf: 'center', marginBottom: 12 }}
+            />
+            <Text style={[styles.cardHeaderTitle, { textAlign: 'center', fontSize: 16, marginBottom: 8 }]}>TKDCORE</Text>
+            <Text style={[styles.cardDescription, { textAlign: 'center', marginBottom: 16 }]}>{registerMode ? 'Crea tu cuenta de atleta. Los campos con * son obligatorios; el resto de tu ficha (sexo, categoría, cinturón, peso y altura) te lo pediremos al entrar.' : 'Debes iniciar sesión para acceder a la app.'}</Text>
+            {registerMode && (
+              <>
+                <Text style={styles.detailLabel}>Nombres y apellidos *</Text>
+                <TextInput
+                  style={styles.apiTextInput}
+                  value={registerName}
+                  onChangeText={setRegisterName}
+                  placeholder="Tu nombre completo"
+                  placeholderTextColor="#64748b"
+                />
+                <Text style={[styles.detailLabel, { marginTop: 12 }]}>Fecha de nacimiento * (AAAA-MM-DD)</Text>
+                <TextInput
+                  style={styles.apiTextInput}
+                  value={registerBirth}
+                  onChangeText={setRegisterBirth}
+                  placeholder="2000-05-20"
+                  placeholderTextColor="#64748b"
+                  autoCapitalize="none"
+                  maxLength={10}
+                />
+                <Text style={[styles.detailLabel, { marginTop: 12 }]}>Nombre de usuario * (3-32: letras, números, . _ -)</Text>
+              </>
+            )}
+            {!registerMode && <Text style={styles.detailLabel}>Usuario</Text>}
             <TextInput
               style={styles.apiTextInput}
               value={loginIdentifier}
@@ -739,7 +1037,7 @@ export default function App() {
               autoCapitalize="none"
               autoCorrect={false}
             />
-            <Text style={[styles.detailLabel, { marginTop: 12 }]}>Contraseña</Text>
+            <Text style={[styles.detailLabel, { marginTop: 12 }]}>{registerMode ? 'Contraseña * (mínimo 8 caracteres)' : 'Contraseña'}</Text>
             <TextInput
               style={styles.apiTextInput}
               value={loginPassword}
@@ -753,33 +1051,44 @@ export default function App() {
             {loginError ? <Text style={{ color: '#fca5a5', fontSize: 12, marginTop: 12 }}>{loginError}</Text> : null}
             <TouchableOpacity
               style={[styles.primaryButton, { marginTop: 18, backgroundColor: '#0284c7' }]}
-              onPress={handleLogin}
+              onPress={registerMode ? handleRegisterAthlete : handleLogin}
               disabled={isLoggingIn}
             >
               <Ionicons name="lock-closed-outline" size={16} color="#fff" />
-              <Text style={styles.primaryButtonText}>{isLoggingIn ? 'Conectando...' : 'Iniciar sesión'}</Text>
+              <Text style={styles.primaryButtonText}>{isLoggingIn ? 'Conectando...' : registerMode ? 'Crear cuenta de atleta' : 'Iniciar sesión'}</Text>
             </TouchableOpacity>
-
             <TouchableOpacity
-              style={{ marginTop: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 10, borderColor: '#a6e22e', borderWidth: 1, borderRadius: 10 }}
-              onPress={() => setAppMode('coach')}
+              onPress={() => { setRegisterMode(!registerMode); setLoginError(''); }}
+              accessibilityRole="button"
+              style={{ marginTop: 14, paddingVertical: 6 }}
             >
-              <Ionicons name="shield-checkmark-outline" size={16} color="#a6e22e" />
-              <Text style={{ color: '#a6e22e', fontWeight: '700', fontSize: 13 }}>
-                Entrar al Panel de Entrenador (Coach)
+              <Text style={{ color: '#38bdf8', fontSize: 12, fontWeight: '700', textAlign: 'center' }}>
+                {registerMode ? '¿Ya tienes cuenta? Inicia sesión' : '¿No tienes cuenta? Regístrate como atleta'}
               </Text>
             </TouchableOpacity>
+
+
           </View>
         </View>
+        </ScrollView>
+        </KeyboardAvoidingView>
       </SafeAreaView>
     );
+  }
+
+  if (authenticatedUser.role === 'ATHLETE' && !authenticatedUser.profile?.athleteId) {
+    return <SafeAreaView style={styles.safeArea}>
+      <StatusBar style="light" />
+      <ScrollView contentContainerStyle={{ padding: 16 }}><GamificationProgram /></ScrollView>
+      <TouchableOpacity accessibilityRole="button" style={[styles.primaryButton, { minHeight: 48 }]} onPress={handleLogout}><Text style={styles.primaryButtonText}>Cerrar sesión</Text></TouchableOpacity>
+    </SafeAreaView>;
   }
 
   if (appMode === 'admin') {
     return (
       <AdminApp
         user={authenticatedUser}
-        onLogout={() => { setAuthenticatedUser(null); setAppMode('athlete'); setApiToken(''); }}
+        onLogout={handleLogout}
       />
     );
   }
@@ -788,18 +1097,15 @@ export default function App() {
     return (
       <TrainerApp
         initialUser={authenticatedUser}
-        onSwitchToTelemetry={() => setAppMode('athlete')}
-        onLogout={() => {
-          setAuthenticatedUser(null);
-          setAppMode('athlete');
-          setApiToken('');
-        }}
+        onSwitchToAthlete={() => { void loadAthleteProfile(authenticatedUser?.id); setCurrentTab('training'); setAppMode('athlete'); }}
+        onLogout={handleLogout}
       />
     );
   }
 
   // Heart rate zones
   const getBpmZone = (bpm: number) => {
+    if (currentAthlete.maxBpm <= 0) return { zone: 'Z0', name: 'Sin FC máxima', color: '#64748b' };
     const pct = Math.round((bpm / currentAthlete.maxBpm) * 100);
     if (pct < 60) return { zone: 'Z1', name: 'Recuperación', color: '#38bdf8' };
     if (pct < 70) return { zone: 'Z2', name: 'Aeróbico Ligero', color: '#34d399' };
@@ -834,9 +1140,9 @@ export default function App() {
     } catch {
       setAiAdvice(
         `No se pudo consultar la IA.\n` +
-          `• FC actual: ${currentBpm || 0} BPM\n` +
-          `• TRIMP acumulado: ${trimpScore}\n` +
-          `No se genera una táctica sin datos reales.`
+        `• FC actual: ${currentBpm || 0} BPM\n` +
+        `• TRIMP acumulado: ${trimpScore}\n` +
+        `No se genera una táctica sin datos reales.`
       );
     } finally {
       setAiGenerating(false);
@@ -846,16 +1152,20 @@ export default function App() {
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="light" />
+      <AppUpdates safe={!!authenticatedUser && currentTab === 'profile' && !isTrainingRunning && !scheduledWorkoutRunning && !workoutScreenVisible && !moreVisible && !profileModalVisible} />
 
       {/* Top Header */}
       <View style={styles.header}>
         <View style={styles.headerTitleRow}>
-          <View style={styles.logoBadge}>
-            <MaterialCommunityIcons name="lightning-bolt" size={20} color="#38bdf8" />
+          <View style={[styles.logoBadge, { overflow: 'hidden', padding: 0 }]}>
+            <Image
+              source={require('./assets/icon.png')}
+              style={{ width: 34, height: 34, borderRadius: 8 }}
+            />
           </View>
           <View>
             <View style={styles.rowCenter}>
-              <Text style={styles.headerTitle}>TKD GLOBAL HUB</Text>
+              <Text style={styles.headerTitle}>TKDCORE</Text>
               <View style={styles.proTag}>
                 <Text style={styles.proTagText}>PRO WT</Text>
               </View>
@@ -880,27 +1190,20 @@ export default function App() {
               {authenticatedUser?.name?.split(' ')[0] ?? currentAthlete.name.split(' ')[0]}
             </Text>
           </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.athleteSwitchBtn, { borderColor: '#a6e22e', backgroundColor: '#a6e22e20', marginLeft: 8 }]}
-            onPress={() => setAppMode('coach')}
-          >
-            <Ionicons name="shield-checkmark" size={16} color="#a6e22e" />
-            <Text style={[styles.athleteSwitchText, { color: '#a6e22e', fontWeight: '800' }]}>
-              Panel Coach
-            </Text>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Cerrar sesión" onPress={handleLogout} style={{ width: 48, height: 48, alignItems: 'center', justifyContent: 'center' }}>
+            <Ionicons name="log-out-outline" size={24} color="#fda4af" />
           </TouchableOpacity>
         </View>
       </View>
 
-      {/* BLE & Vercel Telemetry Status Bar */}
+      {/* BLE & API Telemetry Status Bar */}
       <View style={styles.statusBarWrapper}>
         {/* BLE Status Pill */}
         <TouchableOpacity
           style={[styles.statusPill,
-            isConnected
-              ? { backgroundColor: '#052e16' }
-              : { backgroundColor: '#1c1917' }
+          isConnected
+            ? { backgroundColor: '#052e16' }
+            : { backgroundColor: '#1c1917' }
           ]}
           onPress={() => {
             setBleScanModalVisible(true);
@@ -912,17 +1215,17 @@ export default function App() {
             {
               backgroundColor:
                 ble.status === 'connected' ? '#22c55e' :
-                ble.status === 'scanning'  ? '#facc15' :
-                ble.status === 'error'     ? '#ef4444' :
-                                             '#475569',
+                  ble.status === 'scanning' ? '#facc15' :
+                    ble.status === 'error' ? '#ef4444' :
+                      '#475569',
             }
           ]} />
           <Text style={styles.statusPillText}>
-            {ble.status === 'connected'   ? `♥ ${ble.deviceName || 'BLE'}` :
-             ble.status === 'scanning'    ? 'Buscando...' :
-             ble.status === 'connecting'  ? 'Conectando...' :
-             ble.status === 'error'       ? 'Error BLE ✕' :
-                                            'COOSPO HW9'}
+            {ble.status === 'connected' ? `♥ ${ble.deviceName || 'BLE'}` :
+              ble.status === 'scanning' ? 'Buscando...' :
+                ble.status === 'connecting' ? 'Conectando...' :
+                  ble.status === 'error' ? 'Error BLE ✕' :
+                    'Sensor BLE'}
           </Text>
         </TouchableOpacity>
 
@@ -955,11 +1258,16 @@ export default function App() {
         >
           <Ionicons name="cloud-done-outline" size={12} color="#34d399" />
           <Text style={[styles.statusPillText, { color: '#34d399', marginLeft: 4 }]}>
-            Vercel API
+            Servidor API
           </Text>
         </TouchableOpacity>
       </View>
 
+      {(['training', 'telemetry', 'tabata'] as ActiveTab[]).includes(currentTab) && <View style={{ flexDirection: 'row', padding: 10, gap: 8 }}>
+        {([{ tab: 'training', title: 'Entrenamientos', icon: 'barbell-outline' }, { tab: 'telemetry', title: 'Pulsaciones', icon: 'heart-outline' }, { tab: 'tabata', title: 'Tabata', icon: 'timer-outline' }] as const).map(({ tab, title, icon }) => <TouchableOpacity key={tab} accessibilityRole="button" accessibilityLabel={title} onPress={() => setCurrentTab(tab)} style={{ flex: 1, alignItems: 'center', padding: 10, borderRadius: 12, backgroundColor: currentTab === tab ? '#0c4a6e' : '#0b1423' }}>
+          <Ionicons name={icon} size={22} color="#38bdf8" /><Text style={{ color: '#e2e8f0', fontSize: 11, marginTop: 4 }}>{title}</Text>
+        </TouchableOpacity>)}
+      </View>}
       {/* Screen Body */}
       <ScrollView style={styles.contentContainer} showsVerticalScrollIndicator={false}>
         <UpcomingTrainings
@@ -967,13 +1275,63 @@ export default function App() {
           currentBpm={currentBpm}
           isConnected={isConnected}
           visible={currentTab === 'training'}
+          finishBlockRequest={finishScheduledBlockRequest}
+          addExtraBlockRequest={addExtraBlockRequest}
+          startManualWorkoutRequest={startManualWorkoutRequest}
+          finishWorkoutRequest={finishScheduledWorkoutRequest}
+          selectBlockRequest={selectScheduledBlockRequest}
           onRunningChange={setScheduledWorkoutRunning}
+          onFinishingChange={setScheduledWorkoutFinishing}
+          onCompleted={() => setTrainingHistoryRefresh((value) => value + 1)}
+          onWorkoutChange={(workout) => {
+            setScheduledWorkout(workout);
+            setWorkoutScreenVisible(Boolean(workout));
+            if (workout) {
+              setScheduledWorkoutBlockIndex(0);
+              setScheduledWorkoutBlockCompleted(false);
+            } else {
+              setScheduledWorkoutElapsed(0);
+              setScheduledWorkoutBlockIndex(0);
+              setScheduledWorkoutBlockCompleted(false);
+              setScheduledExtraBlocks([]);
+            }
+          }}
+          onOpenWorkout={() => setWorkoutScreenVisible(true)}
           onBlockTelemetryChange={(telemetry) => {
+            const previous = scheduledBlockTelemetryRef.current;
+            const transition = previous?.currentBlock.id !== telemetry?.currentBlock.id || previous?.awaitingBlock !== telemetry?.awaitingBlock;
             scheduledBlockTelemetryRef.current = telemetry;
+            const plannedBlocks = scheduledWorkout?.blocks?.length
+              ? scheduledWorkout.blocks
+              : scheduledWorkout
+                ? [{ id: `block-${scheduledWorkout.id}`, title: scheduledWorkout.title, durationMinutes: Math.max(1, scheduledWorkout.durationMinutes || 1) }]
+                : [];
+            const seenIds = new Set(plannedBlocks.map((block) => block.id));
+            const extras: Array<{ id: string; title: string; durationMinutes: number; instructions?: string }> = [];
+            for (const attempt of telemetry?.blocks || []) {
+              const sourceId = attempt.sourceBlockId || attempt.id;
+              if (sourceId.startsWith('extra-') && !seenIds.has(sourceId)) {
+                seenIds.add(sourceId);
+                extras.push({ id: sourceId, title: attempt.title, durationMinutes: attempt.durationMinutes || 15, instructions: attempt.instructions });
+              }
+            }
+            setScheduledExtraBlocks((prev) => (
+              prev.length === extras.length && prev.every((item, idx) => item.id === extras[idx].id && item.title === extras[idx].title)
+                ? prev
+                : extras
+            ));
+            setScheduledWorkoutElapsed(telemetry?.elapsedSeconds || 0);
+            setScheduledWorkoutBlockIndex(sourceBlockIndex(telemetry?.currentBlock, [...plannedBlocks, ...extras]));
+            setScheduledWorkoutBlockCompleted(Boolean(telemetry?.currentBlock.completed));
+            setScheduledAwaitingBlock(Boolean(telemetry?.awaitingBlock));
+            setScheduledAttemptId(telemetry?.currentBlock.id);
+            setScheduledTimer(telemetry?.synchronizedTabata);
             if (liveTelemetrySnapshotRef.current) {
-              liveTelemetrySnapshotRef.current.blockTelemetry = telemetry || undefined;
+              liveTelemetrySnapshotRef.current.blockTelemetry = telemetry;
+              liveTelemetrySnapshotRef.current.sessionDurationSec = telemetry?.elapsedSeconds || 0;
               liveTelemetrySnapshotRef.current.isTrainingRunning = Boolean(telemetry) || isTrainingRunning;
               liveTelemetrySnapshotRef.current.trainingMode = telemetry?.trainingMode || trainingMode;
+              if (transition) void transmitLatestSampleRef.current();
             }
           }}
         />
@@ -1025,7 +1383,7 @@ export default function App() {
                 >
                   <MaterialCommunityIcons name="bluetooth-connect" size={16} color="#fff" />
                   <Text style={styles.primaryButtonText}>
-                    {ble.status === 'scanning' ? 'Buscando COOSPO HW9...' : 'Conectar Pulsómetro BLE'}
+                    {ble.status === 'scanning' ? 'Buscando sensores BLE...' : 'Conectar sensor BLE'}
                   </Text>
                 </TouchableOpacity>
               )}
@@ -1047,7 +1405,7 @@ export default function App() {
                     {
                       width: `${Math.min(
                         100,
-                        currentBpm > 0 ? Math.round((currentBpm / currentAthlete.maxBpm) * 100) : 0
+                        currentBpm > 0 && currentAthlete.maxBpm > 0 ? Math.round((currentBpm / currentAthlete.maxBpm) * 100) : 0
                       )}%`,
                       backgroundColor: isConnected ? currentZone.color : '#334155',
                     },
@@ -1056,9 +1414,9 @@ export default function App() {
               </View>
               <View style={styles.rowBetween}>
                 <Text style={styles.statLabel}>
-                  {currentBpm > 0 ? `${Math.round((currentBpm / currentAthlete.maxBpm) * 100)}% de FC Máxima` : 'Conecta el pulsómetro'}
+                  {currentAthlete.maxBpm <= 0 ? 'Añade la fecha de nacimiento o una FC máxima personal' : currentBpm > 0 ? `${Math.round((currentBpm / currentAthlete.maxBpm) * 100)}% de FC máxima` : 'Conecta el pulsómetro'}
                 </Text>
-                <Text style={styles.statLabel}>Máx: {currentAthlete.maxBpm} BPM</Text>
+                <Text style={styles.statLabel}>Máx: {currentAthlete.maxBpm || '—'}{currentAthlete.maxBpmSource === 'estimated' ? ' estimada' : ''} BPM</Text>
               </View>
 
               {/* Quick Metrics */}
@@ -1070,7 +1428,7 @@ export default function App() {
                 <View style={styles.metricItem}>
                   <Text style={styles.metricItemLabel}>Carga TRIMP</Text>
                   <Text style={[styles.metricItemValue, { color: '#fbbf24' }]}>
-                    {trimpScore} pts
+                    {currentAthlete.maxBpm > 0 ? `${trimpScore} pts` : 'Sin FC máxima'}
                   </Text>
                 </View>
                 <View style={styles.metricItem}>
@@ -1084,7 +1442,7 @@ export default function App() {
               {/* Gráfica de Pulsaciones en Tiempo Real (ECG Dinámico WT) */}
               <RealtimePpmChart
                 currentBpm={currentBpm}
-                maxBpm={currentAthlete.maxBpm || 200}
+                maxBpm={currentAthlete.maxBpm}
                 restingBpm={currentAthlete.restBpm || 55}
                 activeZoneColor={currentZone.color}
                 isLive={isConnected}
@@ -1106,23 +1464,27 @@ export default function App() {
               )}
 
               {/* Estado de transmisión en vivo al servidor (PPM → Coach) */}
-              <View style={{ marginTop: 12, flexDirection: 'row', alignItems: 'center', gap: 8,
+              <View style={{
+                marginTop: 12, flexDirection: 'row', alignItems: 'center', gap: 8,
                 backgroundColor: isTransmittingLive ? '#052e16' : '#1e293b',
                 borderRadius: 10, padding: 10,
-                borderWidth: 1, borderColor: isTransmittingLive ? '#22c55e40' : '#334155' }}>
+                borderWidth: 1, borderColor: isTransmittingLive ? '#22c55e40' : '#334155'
+              }}>
                 <Ionicons
                   name={isTransmittingLive ? 'radio' : 'cloud-upload-outline'}
                   size={16}
                   color={isTransmittingLive ? '#4ade80' : '#64748b'}
                 />
                 <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 11, fontWeight: '700',
-                    color: isTransmittingLive ? '#4ade80' : '#64748b' }}>
+                  <Text style={{
+                    fontSize: 11, fontWeight: '700',
+                    color: isTransmittingLive ? '#4ade80' : '#64748b'
+                  }}>
                     {isTransmittingLive ? 'PPM transmitiendo al entrenador en vivo' :
                       !isConnected ? 'Conecta el pulsómetro para transmitir PPM' :
-                      currentBpm <= 0 ? 'Pulsómetro conectado, esperando PPM' :
-                      !liveTelemetrySnapshotRef.current?.athleteId ? 'Falta vincular este usuario a un atleta' :
-                      'Servidor sin confirmar la transmisión'}
+                        currentBpm <= 0 ? 'Pulsómetro conectado, esperando PPM' :
+                          !liveTelemetrySnapshotRef.current?.athleteId ? 'Falta vincular este usuario a un atleta' :
+                            'Servidor sin confirmar la transmisión'}
                   </Text>
                   {!isTransmittingLive && liveTelemetryError ? (
                     <Text style={{ fontSize: 10, color: '#fca5a5', marginTop: 2 }}>
@@ -1190,6 +1552,8 @@ export default function App() {
               </View>
             </View>
 
+            {appMode === 'athlete' && authenticatedUser && <DrillLibrary />}
+
             <View style={styles.card}>
               <View style={styles.rowBetween}>
                 <View>
@@ -1204,9 +1568,9 @@ export default function App() {
                 <View style={styles.raceProtocolBox}>
                   <Text style={styles.racePhaseLabel}>
                     {racePhase === 'round' ? `ASALTO ${raceRound} · 2:00` :
-                     racePhase === 'rest' ? 'DESCANSO · 1:00' :
-                     racePhase === 'long-rest' ? 'DESCANSO LARGO · 3:00' :
-                     racePhase === 'ready' ? `BLOQUE DE ${raceRound} ASALTOS COMPLETADO` : 'LISTO PARA COMENZAR'}
+                      racePhase === 'rest' ? 'DESCANSO · 1:00' :
+                        racePhase === 'long-rest' ? 'DESCANSO LARGO · 3:00' :
+                          racePhase === 'ready' ? `BLOQUE DE ${raceRound} ASALTOS COMPLETADO` : 'LISTO PARA COMENZAR'}
                   </Text>
                   <Text style={styles.raceProtocolText}>Solo se puede finalizar después de completar cada bloque de 3 asaltos.</Text>
                 </View>
@@ -1238,7 +1602,7 @@ export default function App() {
               {isTrainingRunning && (
                 <RealtimePpmChart
                   currentBpm={currentBpm}
-                  maxBpm={currentAthlete.maxBpm || 200}
+                  maxBpm={currentAthlete.maxBpm}
                   restingBpm={currentAthlete.restBpm || 55}
                   activeZoneColor={currentZone.color}
                   isLive={isConnected}
@@ -1256,11 +1620,15 @@ export default function App() {
               {trainingError ? <Text style={styles.trainingError}>{trainingError}</Text> : null}
               <TouchableOpacity
                 style={[styles.primaryButton, { backgroundColor: isTrainingRunning ? '#9f1239' : '#0369a1' }]}
-                onPress={toggleTraining}
-                disabled={scheduledWorkoutRunning || (trainingMode === 'round-races' && racePhase !== 'ready' && racePhase !== 'idle')}
+                onPress={() => {
+                  if (trainingMode === 'round-races' && racePhase === 'ready') void finishRaceBlock();
+                  else if (isTrainingRunning) setWorkoutScreenVisible(true);
+                  else void startTraining();
+                }}
+                disabled={scheduledWorkoutRunning || (trainingMode === 'round-races' && racePhase !== 'ready' && racePhase !== 'idle' && !isTrainingRunning)}
               >
-                <Ionicons name={isTrainingRunning ? 'stop-circle-outline' : 'play-circle-outline'} size={18} color="#fff" />
-                <Text style={styles.primaryButtonText}>{trainingMode === 'round-races' && racePhase === 'ready' ? 'Finalizar bloque y guardar' : isTrainingRunning ? 'En curso...' : 'Iniciar entrenamiento'}</Text>
+                <Ionicons name={trainingMode === 'round-races' && racePhase === 'ready' ? 'stop-circle-outline' : isTrainingRunning ? 'open-outline' : 'play-circle-outline'} size={18} color="#fff" />
+                <Text style={styles.primaryButtonText}>{trainingMode === 'round-races' && racePhase === 'ready' ? 'Finalizar bloque y guardar' : isTrainingRunning ? 'Volver al entrenamiento' : 'Iniciar entrenamiento'}</Text>
               </TouchableOpacity>
               {trainingMode === 'round-races' && racePhase === 'ready' && (
                 <TouchableOpacity
@@ -1282,7 +1650,34 @@ export default function App() {
           </View>
         )}
 
-        {currentTab === 'tabata' && <TabataTimer />}
+        {currentTab === 'tabata' && (
+          <TabataTimer
+            plans={aiPlans as AITrainingPlanRecord[]}
+            initialSelection={tabataInitialSelection}
+            scheduledTrainings={scheduledTrainings}
+            scheduledLoading={scheduledTabataLoading}
+            scheduledError={scheduledTabataError}
+            canEditScheduledBlocks={appMode !== 'athlete'}
+            onSaveScheduledTrainingBlocks={saveScheduledTrainingBlocks}
+            onDeleteScheduledTraining={deleteScheduledTraining}
+            onStartAdvanced={(config, onComplete) => {
+              if (scheduledWorkoutRunning && scheduledAwaitingBlock) {
+                Alert.alert('Sin bloque activo', 'Selecciona o reactiva un bloque del entrenamiento antes de iniciar el Tabata avanzado.');
+                setWorkoutScreenVisible(true);
+                return;
+              }
+              if (isTrainingRunning && trainingMode === 'round-races') {
+                Alert.alert('Carrera en curso', 'Finaliza la carrera antes de iniciar un Tabata avanzado.');
+                return;
+              }
+              setAdvancedTabataRequest((previous) => ({ config, onComplete, requestId: (previous?.requestId ?? 0) + 1 }));
+              if (!scheduledWorkoutRunning && !isTrainingRunning) {
+                setTrainingMode('physical');
+                void startTraining('physical');
+              } else setWorkoutScreenVisible(true);
+            }}
+          />
+        )}
 
         {currentTab === 'history' && (
           <View style={styles.tabContent}>
@@ -1292,25 +1687,164 @@ export default function App() {
                 <Ionicons name="refresh" size={20} color="#38bdf8" />
               </TouchableOpacity>
             </View>
+            {!trainingHistoryLoading && !trainingHistoryError && (
+              <View style={styles.card}>
+                <Text style={styles.cardHeaderTitle}>ACTIVIDAD DE ESTA SEMANA</Text>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 12 }}>
+                  {[
+                    { value: trainingActivity.sessions, label: 'Sesiones' },
+                    { value: trainingActivity.minutes, label: 'Minutos' },
+                    { value: trainingActivity.trimp, label: 'TRIMP' },
+                    { value: trainingActivity.currentStreak, label: 'Días seguidos' },
+                  ].map((metric) => (
+                    <View key={metric.label} style={{ alignItems: 'center', flex: 1 }}>
+                      <Text style={{ color: '#f8fafc', fontSize: 17, fontWeight: '800' }}>{metric.value}</Text>
+                      <Text style={{ color: '#64748b', fontSize: 9, textAlign: 'center', marginTop: 3 }}>{metric.label}</Text>
+                    </View>
+                  ))}
+                </View>
+                <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', height: 74, marginTop: 12 }}>
+                  {trainingActivity.days.map((day) => (
+                    <View key={day.key} style={{ alignItems: 'center', flex: 1, height: '100%', justifyContent: 'flex-end' }}>
+                      <View
+                        accessibilityLabel={`${day.key}: ${day.minutes} minutos entrenados`}
+                        style={{ width: 18, maxHeight: 55, height: Math.max(day.minutes ? 8 : 3, Math.min(55, day.minutes / Math.max(1, ...trainingActivity.days.map((item) => item.minutes)) * 55)), backgroundColor: day.minutes ? '#0ea5e9' : '#1e293b', borderRadius: 5 }}
+                      />
+                      <Text style={{ color: '#64748b', fontSize: 9, marginTop: 5 }}>{day.label}</Text>
+                    </View>
+                  ))}
+                </View>
+                <Text style={styles.cardDescription}>
+                  {trainingActivity.activeDays} de 7 días activos · Solo cuentan sesiones completadas registradas.
+                </Text>
+              </View>
+            )}
             {trainingHistoryLoading ? <Text style={styles.cardDescription}>Cargando sesiones...</Text> : null}
             {trainingHistoryError ? <Text style={styles.trainingError}>{trainingHistoryError}</Text> : null}
             {!trainingHistoryLoading && !trainingHistoryError && trainingHistory.length === 0 ? (
-              <View style={styles.card}><Text style={styles.cardDescription}>Aún no hay entrenamientos guardados para tu ficha.</Text></View>
-            ) : null}
-            {trainingHistory.map((session) => (
-              <View key={session.id} style={styles.card}>
-                <View style={styles.rowBetween}>
-                  <Text style={styles.cardHeaderTitle}>{session.title || 'Entrenamiento'}</Text>
-                  <Text style={styles.historyStatus}>{session.status || 'COMPLETED'}</Text>
-                </View>
-                <Text style={styles.cardDescription}>{new Date(session.date).toLocaleDateString('es-ES')} · {session.type}</Text>
-                <View style={styles.historyMetrics}>
-                  <Text style={styles.statLabel}>{session.durationMinutes} min</Text>
-                  <Text style={styles.statLabel}>{session.avgHeartRateBpm} BPM medio</Text>
-                  <Text style={styles.statLabel}>TRIMP {session.trimpScore}</Text>
-                </View>
+              <View style={styles.card}>
+                <Text style={styles.cardDescription}>
+                  {['ADMIN', 'COACH', 'CLUB'].includes(authenticatedUser?.role || '') ? 'Aún no hay entrenamientos completados por tus alumnos.' : 'Aún no hay entrenamientos guardados para tu ficha.'}
+                </Text>
               </View>
-            ))}
+            ) : null}
+            {trainingHistory.map((session) => {
+              const chartSamples = session.bpmSeries?.slice(-32) || [];
+              const sampleValues = chartSamples.map((sample) => sample.bpm);
+              const minimumSample = sampleValues.length ? Math.min(...sampleValues) : 0;
+              const maximumSample = sampleValues.length ? Math.max(...sampleValues) : 0;
+              return (
+                <View key={session.id} style={styles.card}>
+                  <View style={styles.rowBetween}>
+                    <Text style={styles.cardHeaderTitle}>{session.title || 'Entrenamiento'}</Text>
+                    <Text style={styles.historyStatus}>{session.status || 'COMPLETED'}</Text>
+                  </View>
+                  {['ADMIN', 'COACH', 'CLUB'].includes(authenticatedUser?.role || '') && session.athleteName ? (
+                    <Text style={{ color: '#7dd3fc', fontSize: 12, fontWeight: '700', marginTop: 2 }}>{session.athleteName}</Text>
+                  ) : null}
+                  <Text style={styles.cardDescription}>{new Date(session.date).toLocaleDateString('es-ES')} · {session.type}</Text>
+                  <View style={styles.historyMetrics}>
+                    <Text style={styles.statLabel}>{session.durationMinutes} min</Text>
+                    <Text style={styles.statLabel}>{session.avgHeartRateBpm > 0 ? `${session.avgHeartRateBpm} BPM medio` : 'Sin PPM'}</Text>
+                    <Text style={styles.statLabel}>TRIMP {session.trimpScore}</Text>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => setExpandedTrainingId((current) => current === session.id ? null : session.id)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${expandedTrainingId === session.id ? 'Ocultar' : 'Ver'} resumen de ${session.title}`}
+                    style={{ marginTop: 10, paddingVertical: 6 }}
+                  >
+                    <Text style={{ color: '#38bdf8', fontSize: 12, fontWeight: '700' }}>
+                      {expandedTrainingId === session.id ? 'Ocultar resumen' : 'Ver resumen completo'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => setHeartRateDetail(session)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Ver pulsaciones por ejercicio de ${session.title}`}
+                    style={{ marginTop: 4, paddingVertical: 6 }}
+                  >
+                    <Text style={{ color: '#7dd3fc', fontSize: 12, fontWeight: '700' }}>Ver pulsaciones por ejercicio</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => void shareTrainingPdf(session).catch((error) => Alert.alert('No se pudo generar el PDF', error instanceof Error ? error.message : 'Error al generar el PDF.'))}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Guardar PDF de ${session.title}`}
+                    style={{ marginTop: 4, paddingVertical: 6 }}
+                  >
+                    <Text style={{ color: '#7dd3fc', fontSize: 12, fontWeight: '700' }}>Guardar o compartir PDF</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => confirmDeleteCompletedTraining(session)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Eliminar entrenamiento ${session.title}`}
+                    style={{ marginTop: 4, paddingVertical: 6, flexDirection: 'row', alignItems: 'center', gap: 6 }}
+                  >
+                    <Ionicons name="trash-outline" size={16} color="#ef4444" />
+                    <Text style={{ color: '#ef4444', fontSize: 12, fontWeight: '700' }}>Eliminar</Text>
+                  </TouchableOpacity>
+                  {expandedTrainingId === session.id && (
+                    <View style={{ marginTop: 6, paddingTop: 10, borderTopWidth: 1, borderTopColor: '#1e293b' }}>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
+                        <Text style={styles.statLabel}>Máximo: {session.maxHeartRateBpm || '—'} BPM</Text>
+                        <Text style={styles.statLabel}>Esfuerzo: {session.rpeScore || '—'}/10</Text>
+                        <Text style={styles.statLabel}>Muestras reales: {session.bpmSeries?.length || 0}</Text>
+                      </View>
+                      {session.bpmSeries?.length ? (
+                        <View>
+                          <Text style={[styles.cardDescription, { marginTop: 12, marginBottom: 8 }]}>Curva de muestras reales de PPM</Text>
+                          <View style={{ height: 68, flexDirection: 'row', alignItems: 'flex-end', gap: 2 }}>
+                            {chartSamples.map((sample, index) => {
+                              const ratio = maximumSample === minimumSample ? 1 : (sample.bpm - minimumSample) / (maximumSample - minimumSample);
+                              return (
+                                <View
+                                  key={`${sample.time}-${index}`}
+                                  accessibilityLabel={`${sample.bpm} pulsaciones por minuto`}
+                                  style={{
+                                    flex: 1,
+                                    height: `${Math.round(20 + ratio * 80)}%`,
+                                    minWidth: 2,
+                                    borderTopLeftRadius: 2,
+                                    borderTopRightRadius: 2,
+                                    backgroundColor: '#f43f5e',
+                                  }}
+                                />
+                              );
+                            })}
+                          </View>
+                          <Text style={[styles.cardDescription, { marginTop: 5 }]}>
+                            {session.bpmSeries[0].bpm} → {session.bpmSeries[session.bpmSeries.length - 1].bpm} BPM
+                          </Text>
+                        </View>
+                      ) : (
+                        <Text style={[styles.cardDescription, { marginTop: 10 }]}>
+                          {session.blockMetrics?.some((block) => block.sampleCount > 0)
+                            ? 'No hay curva detallada; los PPM reales por bloque aparecen abajo.'
+                            : 'Esta sesión no tiene muestras reales de PPM guardadas.'}
+                        </Text>
+                      )}
+                      {session.heartRateZones && (
+                        <View style={{ marginTop: 12 }}>
+                          <Text style={styles.cardDescription}>Tiempo por zonas · Z1 {session.heartRateZones.zone1RecoveryMin} min · Z2 {session.heartRateZones.zone2AerobicMin} min · Z3 {session.heartRateZones.zone3TempoMin} min · Z4 {session.heartRateZones.zone4ThresholdMin} min · Z5 {session.heartRateZones.zone5AnaerobicMin} min</Text>
+                        </View>
+                      )}
+                      {!!session.blockMetrics?.length && (
+                        <View style={{ marginTop: 12 }}>
+                          <Text style={[styles.cardDescription, { fontWeight: '700', marginBottom: 5 }]}>PPM por bloque</Text>
+                          {session.blockMetrics.map((block, index) => (
+                            <Text key={block.id || index} style={[styles.cardDescription, { marginTop: 3 }]}>
+                              {attemptLabel(block)} · ID {block.id}: {block.sampleCount > 0
+                                ? `${block.avgBpm} BPM medio · ${block.maxBpm} BPM máximo · ${block.sampleCount} muestras`
+                                : 'Sin muestras reales'}
+                            </Text>
+                          ))}
+                        </View>
+                      )}
+                    </View>
+                  )}
+                </View>
+              );
+            })}
           </View>
         )}
 
@@ -1326,7 +1860,13 @@ export default function App() {
                   </Text>
                 </View>
                 <View style={styles.accuracyTag}>
-                  <Text style={styles.accuracyTagText}>Sin datos de entrenamiento</Text>
+                  <Text style={styles.accuracyTagText}>
+                    {currentBpm > 0
+                      ? `${currentBpm} BPM en vivo`
+                      : trainingHistory.length > 0
+                        ? `${trainingHistory.length} sesiones registradas`
+                        : 'Sin datos de entrenamiento'}
+                  </Text>
                 </View>
               </View>
 
@@ -1368,7 +1908,55 @@ export default function App() {
                           {session.date} · {session.title}{session.optional ? ' · Opcional' : ''} · {session.durationMinutes} min
                         </Text>
                         <Text style={styles.cardDescription}>{session.objective}</Text>
-                        {(session.exercises || []).map((exercise: any, exerciseIndex: number) => (
+                        {(session.blocks || []).map((block: any, blockIndex: number) => (
+                          <View key={`${block.name}-${blockIndex}`} style={{ marginTop: 8, padding: 9, backgroundColor: '#0b1726', borderRadius: 10 }}>
+                            <Text style={{ color: '#cbd5e1', fontSize: 11, fontWeight: '800' }}>
+                              {block.name} · repetir {block.repetitions ?? '?'} vez/veces
+                            </Text>
+                            {!!block.instructions?.trim() && (
+                              <Text style={[styles.cardDescription, { marginTop: 5 }]}>{block.instructions}</Text>
+                            )}
+                            {(block.exercises || []).map((exercise: any, exerciseIndex: number) => {
+                              const selection: TabataExerciseSelection = {
+                                planId: record.id,
+                                planTitle: record.objective || weeklyPlan.objective || 'Plan semanal',
+                                sessionTitle: session.title,
+                                blockKey: `${record.id}:${session.date}:${blockIndex}`,
+                                block,
+                                exerciseIndex,
+                                exercise,
+                              };
+                              return (
+                                <TouchableOpacity
+                                  key={`${exercise.name}-${exerciseIndex}`}
+                                  disabled={!exercise.timer}
+                                  onPress={() => {
+                                    setTabataInitialSelection(selection);
+                                    setCurrentTab('tabata');
+                                  }}
+                                  style={{ marginTop: 6, padding: 8, backgroundColor: '#172033', borderRadius: 8, opacity: exercise.timer ? 1 : 0.55 }}
+                                >
+                                  <Text style={[styles.cardDescription, { color: '#7dd3fc' }]}>
+                                    {exercise.name} · {exercise.objective}
+                                  </Text>
+                                  <Text style={[styles.cardDescription, { marginTop: 3 }]}>{exercise.instructions}</Text>
+                                  {!!exercise.coachingCues?.length && (
+                                    <Text style={[styles.cardDescription, { marginTop: 3 }]}>Claves técnicas: {exercise.coachingCues.join(' · ')}</Text>
+                                  )}
+                                  <Text style={{ color: '#7dd3fc', fontSize: 10, marginTop: 3 }}>
+                                    {exercise.timer
+                                      ? `${exercise.timer.workSeconds ?? '?'}s trabajo · ${exercise.timer.rounds ?? '?'} vueltas · descanso ${exercise.timer.roundRestSeconds ?? '?'}s · Tocar para cargar en Tabata`
+                                      : 'Este plan no tiene parámetros Tabata.'}
+                                  </Text>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </View>
+                        ))}
+                        {!!session.recoveryNotes?.length && (
+                          <Text style={[styles.cardDescription, { color: '#7dd3fc', marginTop: 6 }]}>Recuperación: {session.recoveryNotes.join(' · ')}</Text>
+                        )}
+                        {(!session.blocks || session.blocks.length === 0) && (session.exercises || []).map((exercise: any, exerciseIndex: number) => (
                           <Text key={`${exercise.name}-${exerciseIndex}`} style={styles.cardDescription}>
                             • {exercise.name}: {exercise.instructions}
                           </Text>
@@ -1442,8 +2030,8 @@ export default function App() {
               <View style={styles.bioMatrix}>
                 <View style={styles.bioMatrixItem}>
                   <Text style={styles.bioMatrixLbl}>Readiness</Text>
-                  <Text style={[styles.bioMatrixVal, { color: '#34d399' }]}>
-                    {currentAthlete.readiness}%
+                  <Text style={[styles.bioMatrixVal, { color: !dailyReadiness ? '#94a3b8' : dailyReadiness.score >= 65 ? '#34d399' : dailyReadiness.score >= 45 ? '#fbbf24' : '#f43f5e' }]}>
+                    {dailyReadiness ? `${Math.round(dailyReadiness.score)}%` : 'Sin datos'}
                   </Text>
                 </View>
                 <View style={styles.bioMatrixItem}>
@@ -1460,6 +2048,13 @@ export default function App() {
                 </View>
               </View>
 
+              <Text style={styles.cardDescription}>
+                Readiness es una estimación de tu preparación para entrenar (0–100), calculada con sueño, estrés, recuperación y carga. No es un diagnóstico médico.{dailyReadiness?.estimated ? ' Se han usado valores estimados por falta de datos.' : ''}
+              </Text>
+              {!!readinessError && <Text style={{ color: '#fda4af', fontSize: 12 }}>{readinessError}</Text>}
+              <TouchableOpacity onPress={() => setCurrentTab('readiness')}><Text style={{ color: '#38bdf8', marginBottom: 8 }}>Ver y registrar readiness</Text></TouchableOpacity>
+              {authenticatedUser?.role === 'ATHLETE' && <TouchableOpacity onPress={() => setProfileModalVisible(true)}><Text style={{ color: '#38bdf8', marginBottom: 12 }}>Modificar datos opcionales de mi ficha</Text></TouchableOpacity>}
+              {!!clubAccessError && <Text style={{ color: '#fda4af' }}>{clubAccessError}</Text>}
               <View style={styles.detailRow}>
                 <Text style={styles.detailLabel}>Grado Federativo:</Text>
                 <Text style={styles.detailValue}>{currentAthlete.belt}</Text>
@@ -1483,7 +2078,7 @@ export default function App() {
                   {Math.round(
                     (currentAthlete.record.wins /
                       (currentAthlete.record.wins + currentAthlete.record.losses)) *
-                      100
+                    100
                   )}
                   %)
                 </Text>
@@ -1495,7 +2090,7 @@ export default function App() {
               <Text style={styles.cardHeaderTitle}>CONEXIÓN CON PANEL DE ADMINISTRACIÓN</Text>
               <Text style={styles.cardDescription}>
                 Tus datos biométricos y de pulsometría se sincronizan en tiempo real con el Director y
-                Entrenador federativo a través de la infraestructura Vercel / Edge.
+                Entrenador federativo a través del servidor de TKDCore.
               </Text>
               <View style={styles.syncStatusRow}>
                 <Ionicons name="cloud-done" size={18} color="#34d399" />
@@ -1505,7 +2100,7 @@ export default function App() {
           </View>
         )}
 
-        {currentTab === 'club' && (
+        {currentTab === 'club' && (clubAccess || ['ADMIN', 'CLUB', 'COACH'].includes(authenticatedUser?.role || '')) && (
           <View style={styles.tabContent}>
             <ClubHub
               athleteId={currentAthlete.id === 'unassigned' ? undefined : currentAthlete.id}
@@ -1514,28 +2109,19 @@ export default function App() {
             />
           </View>
         )}
+        {currentTab === 'family' && <View style={styles.tabContent}><GamificationProgram /></View>}
+        {currentTab === 'readiness' && (
+          <View style={styles.tabContent}>
+            <ReadinessScreen
+              role={authenticatedUser?.role || 'ATHLETE'}
+              clubId={authenticatedUser?.clubId || authenticatedUser?.profile?.clubId}
+              hasOwnAthlete={Boolean(authenticatedUser?.profile?.athleteId)}
+            />
+          </View>
+        )}
       </ScrollView>
-
-      {/* Bottom Navigation Bar */}
       <View style={styles.navBar}>
-        <TouchableOpacity
-          style={styles.navItem}
-          onPress={() => setCurrentTab('telemetry')}
-        >
-          <Ionicons
-            name="heart-circle"
-            size={24}
-            color={currentTab === 'telemetry' ? '#38bdf8' : '#64748b'}
-          />
-          <Text
-            style={[
-              styles.navItemText,
-              currentTab === 'telemetry' && styles.navItemTextActive,
-            ]}
-          >
-            Telemetría
-          </Text>
-        </TouchableOpacity>
+
 
         <TouchableOpacity
           style={styles.navItem}
@@ -1544,44 +2130,21 @@ export default function App() {
           <MaterialCommunityIcons
             name="dumbbell"
             size={24}
-            color={currentTab === 'training' ? '#38bdf8' : '#64748b'}
+            color={['training', 'telemetry', 'tabata'].includes(currentTab) ? '#38bdf8' : '#64748b'}
           />
-          <Text style={[styles.navItemText, currentTab === 'training' && styles.navItemTextActive]}>
+          <Text style={[styles.navItemText, ['training', 'telemetry', 'tabata'].includes(currentTab) && styles.navItemTextActive]}>
             Entreno
           </Text>
         </TouchableOpacity>
 
-        <TouchableOpacity
-          style={styles.navItem}
-          onPress={() => setCurrentTab('ai')}
-        >
-          <MaterialCommunityIcons
-            name="brain"
-            size={24}
-            color={currentTab === 'ai' ? '#10b981' : '#64748b'}
-          />
-          <Text
-            style={[
-              styles.navItemText,
-              currentTab === 'ai' && { color: '#10b981', fontWeight: 'bold' },
-            ]}
-          >
-            Táctica IA
-          </Text>
-        </TouchableOpacity>
+        {(clubAccess || ['ADMIN', 'CLUB', 'COACH'].includes(authenticatedUser?.role || '')) && <TouchableOpacity style={styles.navItem} accessibilityRole="button" onPress={() => setCurrentTab('club')}>
+          <Ionicons name="people-outline" size={24} color={currentTab === 'club' ? '#38bdf8' : '#64748b'} />
+          <Text style={[styles.navItemText, currentTab === 'club' && styles.navItemTextActive]}>Mi club</Text>
+        </TouchableOpacity>}
 
-        <TouchableOpacity
-          style={styles.navItem}
-          onPress={() => setCurrentTab('tabata')}
-        >
-          <Ionicons
-            name="timer-outline"
-            size={22}
-            color={currentTab === 'tabata' ? '#38bdf8' : '#64748b'}
-          />
-          <Text style={[styles.navItemText, currentTab === 'tabata' && styles.navItemTextActive]}>
-            Tabata
-          </Text>
+        <TouchableOpacity style={styles.navItem} onPress={openMoreFunctions} accessibilityRole="button" accessibilityLabel="Más funciones">
+          <Ionicons name="add-circle" size={32} color="#38bdf8" />
+          <Text style={styles.navItemText}>Más</Text>
         </TouchableOpacity>
 
         <TouchableOpacity
@@ -1611,14 +2174,57 @@ export default function App() {
           </Text>
         </TouchableOpacity>
 
-        <TouchableOpacity
-          style={styles.navItem}
-          onPress={() => setCurrentTab('club')}
-        >
-          <Ionicons name="business-outline" size={22} color={currentTab === 'club' ? '#38bdf8' : '#64748b'} />
-          <Text style={[styles.navItemText, currentTab === 'club' && styles.navItemTextActive]}>Mi Club</Text>
-        </TouchableOpacity>
-      </View>
+        </View>
+
+        <MoreFunctions visible={moreVisible} role={authenticatedUser?.role} refreshing={moreRefreshing} error={moreError} onClose={() => setMoreVisible(false)} onSelect={(destination) => {
+          setMoreVisible(false);
+          if (destination === 'coach') { if (authenticatedUser?.role === 'COACH') setAppMode('coach'); }
+          else setCurrentTab(destination);
+        }} />
+
+        <TrainingHeartRateDetail session={heartRateDetail} onClose={() => setHeartRateDetail(null)} />
+        <ProfileCompletionModal
+          visible={profileModalVisible}
+          onDone={() => { setProfileModalVisible(false); setProfileRefresh((value) => value + 1); }}
+          onSkip={() => setProfileModalVisible(false)}
+        />
+
+        <WorkoutSessionScreen
+          visible={workoutScreenVisible && (scheduledWorkoutRunning || isTrainingRunning)}
+        title={scheduledWorkout?.title || TRAINING_MODES.find((mode) => mode.key === trainingMode)?.label || 'Entrenamiento'}
+        modeLabel={scheduledWorkout ? 'Programado' : TRAINING_MODES.find((mode) => mode.key === trainingMode)?.label || 'Manual'}
+        currentBpm={currentBpm}
+        heartRateConnected={isConnected}
+        elapsedSeconds={scheduledWorkout ? scheduledWorkoutElapsed : trainingElapsed}
+        blocks={scheduledWorkout
+          ? [
+            ...(scheduledWorkout.blocks?.length
+              ? scheduledWorkout.blocks
+              : [{
+                id: `block-${scheduledWorkout.id}`,
+                title: scheduledWorkout.title,
+                durationMinutes: Math.max(1, scheduledWorkout.durationMinutes || 1),
+              }]),
+            ...scheduledExtraBlocks,
+          ]
+          : undefined}
+        scheduled={Boolean(scheduledWorkout)}
+        scheduledBlockIndex={scheduledWorkoutBlockIndex}
+        scheduledBlockCompleted={scheduledWorkoutBlockCompleted}
+        scheduledAwaitingBlock={scheduledAwaitingBlock}
+        scheduledAttemptId={scheduledAttemptId}
+        synchronizedTabata={scheduledTimer}
+        advancedRequest={advancedTabataRequest}
+        sessionId={scheduledWorkout?.id || String(trainingStartedAtRef.current ?? '')}
+        onSelectBlock={scheduledWorkout ? (index) => setSelectScheduledBlockRequest((previous) => ({ index, requestId: (previous?.requestId || 0) + 1 })) : undefined}
+        onAddExtraBlock={scheduledWorkout ? () => setAddExtraBlockRequest((request) => request + 1) : undefined}
+        onFinishBlock={scheduledWorkout
+          ? () => setFinishScheduledBlockRequest((request) => request + 1)
+          : undefined}
+        onClose={() => setWorkoutScreenVisible(false)}
+        finishing={scheduledWorkoutFinishing}
+        onFinish={scheduledWorkout ? (extraBlockNames) => setFinishScheduledWorkoutRequest((previous) => ({ requestId: previous.requestId + 1, extraBlockNames })) : trainingMode === 'round-races' ? undefined : () => { void toggleTraining(); }}
+      />
 
       {/* Selector de pulsómetros y dispositivos BLE */}
       <Modal
@@ -1634,11 +2240,11 @@ export default function App() {
                 <MaterialCommunityIcons name="bluetooth" size={22} color="#38bdf8" />
                 <Text style={[styles.cardHeaderTitle, { marginLeft: 8 }]}>PULSÓMETROS CERCANOS</Text>
               </View>
-              <TouchableOpacity onPress={() => setBleScanModalVisible(false)}>
-                <Ionicons name="close-circle" size={24} color="#94a3b8" />
-              </TouchableOpacity>
+              <CloseButton onPress={() => setBleScanModalVisible(false)} />
             </View>
-            <Text style={[styles.cardDescription, { marginTop: 8 }]}>Busca HW9, Polar, Garmin, Suunto, Wahoo, Xiaomi, Amazfit, bandas y cualquier sensor BLE compatible.</Text>
+            <Text style={[styles.cardDescription, { marginTop: 8 }]}>
+              Busca HONOR Band 7, COOSPO HW9 y otros anuncios BLE. Detectar un dispositivo no confirma que sea compatible: la conexión comprobará el perfil Heart Rate estándar.
+            </Text>
 
             {ble.status === 'scanning' && (
               <View style={styles.bleSearchStatus}>
@@ -1657,26 +2263,40 @@ export default function App() {
 
             <ScrollView style={styles.bleDeviceList} contentContainerStyle={{ gap: 8 }}>
               {[...ble.nearbyDevices]
-                .sort((a, b) => Number((b.serviceUUIDs || []).some((id) => id.toLowerCase().includes('180d'))) - Number((a.serviceUUIDs || []).some((id) => id.toLowerCase().includes('180d'))))
-                .map((device) => (
-                  <TouchableOpacity
-                    key={device.id}
-                    style={styles.bleDeviceRow}
-                    onPress={async () => {
-                      setBleScanModalVisible(false);
-                      await ble.connect(device);
-                    }}
-                  >
-                    <View style={styles.bleDeviceIcon}>
-                      <MaterialCommunityIcons name="heart-pulse" size={20} color="#38bdf8" />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.bleDeviceName}>{device.name || device.localName || 'Dispositivo BLE sin nombre'}</Text>
-                      <Text style={styles.bleDeviceId}>{device.id}</Text>
-                    </View>
-                    <Ionicons name="chevron-forward" size={18} color="#64748b" />
-                  </TouchableOpacity>
-                ))}
+                .sort((a, b) => Number(advertisesHeartRateService(b)) - Number(advertisesHeartRateService(a)))
+                .map((device) => {
+                  const advertisedServices = device.serviceUUIDs || [];
+                  const hasHeartRateService = advertisesHeartRateService(device);
+                  return (
+                    <TouchableOpacity
+                      key={device.id}
+                      style={styles.bleDeviceRow}
+                      onPress={async () => {
+                        setBleScanModalVisible(false);
+                        await ble.connect(device);
+                      }}
+                    >
+                      <View style={styles.bleDeviceIcon}>
+                        <MaterialCommunityIcons name="heart-pulse" size={20} color="#38bdf8" />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.bleDeviceName}>{device.name || 'Nombre anunciado: no disponible'}</Text>
+                        <Text style={styles.bleDeviceId}>Nombre local: {device.localName || 'no disponible'}</Text>
+                        <Text style={styles.bleDeviceId}>{device.id}</Text>
+                        <Text style={styles.bleDeviceId}>RSSI: {device.rssi !== null ? `${device.rssi} dBm` : 'no disponible'}</Text>
+                        <Text style={styles.bleDeviceId}>
+                          Servicios anunciados: {advertisedServices.length ? advertisedServices.join(', ') : 'ninguno'}
+                        </Text>
+                        <Text style={[styles.bleDeviceId, { color: hasHeartRateService ? '#4ade80' : '#facc15' }]}>
+                          {hasHeartRateService
+                            ? '180D anunciado; compatibilidad GATT pendiente de comprobar'
+                            : 'Detectado, pero no anuncia 180D; compatibilidad pendiente de comprobar'}
+                        </Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={18} color="#64748b" />
+                    </TouchableOpacity>
+                  );
+                })}
             </ScrollView>
 
             <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
@@ -1684,15 +2304,13 @@ export default function App() {
                 <Ionicons name="search-outline" size={16} color="#fff" />
                 <Text style={styles.primaryButtonText}>Buscar de nuevo</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={[styles.primaryButton, { backgroundColor: '#1e293b' }]} onPress={() => setBleScanModalVisible(false)}>
-                <Text style={[styles.primaryButtonText, { color: '#94a3b8' }]}>Cerrar</Text>
-              </TouchableOpacity>
+
             </View>
           </View>
         </View>
       </Modal>
 
-      {/* Modal de Conexión a Vercel & Supabase */}
+      {/* Modal de conexión al servidor */}
       <Modal
         visible={apiUrlModalVisible}
         transparent={true}
@@ -1704,22 +2322,20 @@ export default function App() {
             <View style={styles.rowBetween}>
               <View style={styles.rowCenter}>
                 <Ionicons name="cloud-upload-outline" size={22} color="#38bdf8" />
-                <Text style={[styles.cardHeaderTitle, { marginLeft: 8 }]}>CONEXIÓN API VERCEL</Text>
+                <Text style={[styles.cardHeaderTitle, { marginLeft: 8 }]}>CONEXIÓN API TKDCORE</Text>
               </View>
-              <TouchableOpacity onPress={() => setApiUrlModalVisible(false)}>
-                <Ionicons name="close-circle" size={24} color="#94a3b8" />
-              </TouchableOpacity>
+              <CloseButton onPress={() => setApiUrlModalVisible(false)} />
             </View>
 
             <Text style={[styles.cardDescription, { marginTop: 8 }]}>
-              Configura la URL de tu API en producción (Vercel con base de datos Supabase):
+              Configura la URL de la API de TKDCore en serverfotos:
             </Text>
 
             <TextInput
               style={styles.apiTextInput}
               value={inputApiUrl}
               onChangeText={setInputApiUrl}
-              placeholder="https://admin-panel-chi-khaki.vercel.app/api/v1"
+              placeholder={DEFAULT_API_URL}
               placeholderTextColor="#64748b"
               autoCapitalize="none"
               autoCorrect={false}
@@ -1740,9 +2356,8 @@ export default function App() {
               <TouchableOpacity
                 style={[styles.primaryButton, { backgroundColor: '#1e293b' }]}
                 onPress={() => {
-                  const def = 'https://admin-panel-chi-khaki.vercel.app/api/v1';
-                  setInputApiUrl(def);
-                  setApiUrl(def);
+                  setInputApiUrl(DEFAULT_API_URL);
+                  setApiUrl(DEFAULT_API_URL);
                   setApiUrlModalVisible(false);
                 }}
               >
@@ -1760,10 +2375,11 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
     backgroundColor: '#06090f',
-    paddingTop: RNStatusBar.currentHeight || 0,
   },
   header: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
@@ -1833,6 +2449,7 @@ const styles = StyleSheet.create({
   },
   statusBarWrapper: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     paddingHorizontal: 16,
     paddingVertical: 8,
     gap: 8,
@@ -1868,7 +2485,7 @@ const styles = StyleSheet.create({
     paddingBottom: 24,
   },
   historyStatus: { color: '#34d399', fontSize: 10, fontWeight: '700' },
-  historyMetrics: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 10, gap: 8 },
+  historyMetrics: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', marginTop: 10, gap: 8 },
   card: {
     backgroundColor: '#0b111e',
     borderRadius: 16,
@@ -1882,6 +2499,8 @@ const styles = StyleSheet.create({
   },
   rowBetween: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
     justifyContent: 'space-between',
     alignItems: 'center',
   },
@@ -2291,6 +2910,9 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
     color: '#e2e8f0',
+    flexShrink: 1,
+    textAlign: 'right',
+    maxWidth: '65%',
   },
   syncStatusRow: {
     flexDirection: 'row',
